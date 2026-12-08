@@ -8,6 +8,8 @@ import pytest
 
 import ai_screener
 
+pytestmark = pytest.mark.integration
+
 
 def _mysql_env():
     return {
