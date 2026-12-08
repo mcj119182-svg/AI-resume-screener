@@ -235,7 +235,7 @@ ruff check .
 `.github/workflows/ci.yml`：
 
 1. **Ruff lint**；
-2. **Tests**：启动 MySQL 8.4 + Redis 8.4 service，初始化隔离的 `recruit_test`，跑单元/回归 + 集成测试；LLM 全部 mock，Embedding 用 fake，不依赖真实 API；
+2. **Tests**：启动 MySQL 8.4 + Redis 8.4 service，先执行 `FT._LIST` 确认 Search 模块可用，初始化隔离的 `recruit_test`，跑单元/回归 + 集成测试；LLM 全部 mock，Embedding 用 fake，不依赖真实 API；
 3. **Docker**：`docker build` + `docker compose config` 验证。
 
 `.github/workflows/release.yml`：推送 `v*` tag 时构建并推送 GHCR 镜像（不自动部署服务器）。

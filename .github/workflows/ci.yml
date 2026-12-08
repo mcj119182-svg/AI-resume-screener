@@ -100,6 +100,15 @@ jobs:
       - name: Initialize isolated test database
         run: python scripts/init_test_db.py --reset
 
+      - name: Verify Redis Search module
+        run: |
+          python - <<'PY'
+          import redis
+          client = redis.Redis(host="127.0.0.1", port=6379, protocol=2, socket_connect_timeout=5)
+          client.ping()
+          print("FT._LIST:", client.execute_command("FT._LIST"))
+          PY
+
       - name: Unit and regression tests
         run: pytest -m "not integration and not perf" --cov=. --cov-report=term --cov-report=xml
 
