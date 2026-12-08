@@ -205,14 +205,28 @@ ruff check .
 |---|---|
 | `python test_agent.py` | **162 项通过，0 失败** |
 | `python p1_fix_test.py` | **ALL PASS** |
-| `pytest -m "not perf"` | **49 passed，4 skipped** |
+| `pytest -m "not perf"` | **52 passed，1 skipped**（本机 Redis 5 + MySQL） |
 | MySQL 集成测试 | **4 passed**（本地 `recruit_test`，root/root） |
+| Redis 限流/缓存集成测试 | **3 passed**（真实 Redis，见下） |
 | Ruff | **All checks passed** |
-| Redis 集成测试 | 本机未启动 Redis，**4 skipped**（限流并发、缓存 TTL、向量索引） |
+| 向量检索集成测试 | **1 skipped**：本机 Redis 5 没有 Search 模块，CI 使用 Redis 8.4 执行 |
 | Docker 镜像构建 | 本机 Docker Desktop/WSL 不可用，**未执行**；Compose 配置已通过 `docker compose config` |
 | GitHub Actions | 工作流已写入，**尚未推送，未声称已通过** |
 
-**没有伪造任何性能提升数据。** 计划中的性能对比需要可用的 Redis 8 环境；本机未完成，因此 README 不写“优化前/后”数字。
+### 真实性能采样（不是估算）
+
+环境：Windows、Python 3.13.5、MySQL 8.4.11、本机可用的 Redis **5.0.14.1**（无 Search 模块），
+300 次采样，结果文件：[`benchmarks/results/local-2026-12-08.json`](benchmarks/results/local-2026-12-08.json)。
+
+| 指标 | 旧实现 | 新实现 |
+|---|---:|---:|
+| 限流 p50 | 19.765 ms（每次新建连接 + 2 次 MySQL COUNT） | **0.413 ms**（Redis Lua） |
+| 限流 p95 | 39.196 ms | **0.610 ms** |
+| 缓存命中 p50 | — | **0.104 ms** |
+| 30 并发抢 2 个名额 | — | **allowed=2 / expected=2** |
+
+注意：这是本机微基准，Redis 版本是 5（仅用于限流/缓存验证），**不能代表 Redis 8 向量检索性能**；向量检索、真实 Embedding 调用和端到端 LLM 延迟尚未测。没有伪造任何数字。
+
 
 ---
 
@@ -254,6 +268,9 @@ ruff check .
 ├── migration_v3.sql        # 旧库增量迁移
 ├── tests/                  # pytest 单测/集成/回归
 ├── scripts/init_test_db.py # 初始化隔离测试库
+├── scripts/benchmark.py    # 真实 Redis/MySQL 微基准
+├── scripts/reindex_vectors.py
+├── benchmarks/results/     # 采样结果 JSON
 ├── Dockerfile
 ├── docker-compose.yml
 ├── .github/workflows/
@@ -270,7 +287,7 @@ ruff check .
 4. **接口无鉴权**：`X-User-Id` 可伪造；生产需加 API 网关/鉴权。
 5. **Redis 8 许可证**：RSALv2 / SSPLv1 / AGPLv3 三选一；商用前请确认合规。
 6. **本地 Docker 未验证**：本机 Docker Desktop 依赖的 WSL 不可用；镜像构建与 Compose 运行请以 GitHub Actions 或你的 Docker 环境为准。
-7. **性能数据未采集**：没有可用 Redis 环境时不编造数字；有环境后可用 `pytest -m perf` / 自建压测脚本补充。
+7. **性能数据范围有限**：本机只用 Redis 5 验证了限流/缓存（见上表）；Redis 8 向量检索、真实 Embedding 调用和端到端 LLM 延迟未测。`scripts/benchmark.py` 可在有 Redis 8 的环境复跑，不虚构数字。
 
 ---
 
