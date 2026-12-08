@@ -227,6 +227,8 @@ ruff check .
 
 注意：这是本机微基准，Redis 版本是 5（仅用于限流/缓存验证），**不能代表 Redis 8 向量检索性能**；向量检索、真实 Embedding 调用和端到端 LLM 延迟尚未测。没有伪造任何数字。
 
+额外端到端验证：同一姓名连续 3 次 `precheck_resume`（真实 Redis + MySQL），结果为 `ok / ok / too_many_requests`，第三次 `backend=redis`、`count=2`，说明 Redis 限流与 MySQL 查重链路已接通。
+
 
 ---
 
