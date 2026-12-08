@@ -12,6 +12,8 @@ from rate_limiter import RateLimiter, RateLimitSubject
 from redis_client import RedisClient
 from settings import Settings
 
+pytestmark = pytest.mark.perf
+
 
 @pytest.mark.perf
 def test_rate_limiter_latency_smoke():
