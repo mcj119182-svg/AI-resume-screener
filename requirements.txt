@@ -1,0 +1,9 @@
+fastapi==0.141.1
+uvicorn[standard]==0.51.0
+pymysql==1.2.3
+cryptography>=44.0.0
+requests==2.34.2
+streamlit==1.60.0
+pandas==3.0.5
+python-dotenv==1.2.4
+redis==8.2.0

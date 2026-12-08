@@ -1,0 +1,30 @@
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+exclude = [
+    ".deps",
+    ".venv",
+    ".tmp",
+    ".piptools",
+    "__pycache__",
+]
+
+[tool.ruff.lint]
+# 只启用真正能拦住 bug 的规则，避免把历史代码一次性格式化导致巨大 diff。
+select = ["E4", "E7", "E9", "F", "I"]
+ignore = ["E501"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["ai_screener", "cache", "embeddings", "metrics", "rate_limiter", "redis_client", "semantic_dedup", "settings", "vector_store"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+markers = [
+    "integration: 需要真实 MySQL/Redis 的集成测试",
+    "perf: 性能测试，默认不在普通 CI 中执行",
+]
+
+[tool.coverage.run]
+source = ["."]
+omit = ["tests/*", ".deps/*", ".venv/*"]

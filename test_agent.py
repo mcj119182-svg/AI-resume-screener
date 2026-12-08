@@ -31,10 +31,18 @@
 
 import copy
 import json
+import os
 import re
 import sqlite3
 import sys
 from datetime import datetime, timedelta
+
+# 旧回归脚本固定使用 MySQL 计数 + 关闭缓存/语义，保证 162 项断言语义不变；
+# 新能力的 Redis/缓存/向量测试在 tests/ 目录下单独跑。
+os.environ["RATE_LIMIT_BACKEND"] = "db"
+os.environ["CACHE_ENABLED"] = "false"
+os.environ["SEMANTIC_DEDUP_MODE"] = "off"
+os.environ.pop("REDIS_URL", None)
 
 import ai_screener
 from ai_screener import (
@@ -535,7 +543,7 @@ def test_precheck_is_deterministic():
 
     # 边界：分数高但已过 3 天
     install_fake_db(HISTORY_ZHAOLIU_OLD)
-    model3 = install_scripted_model([
+    model3 = install_scripted_model([  # noqa: F841 - 保留脚本结构，便于调试
         final(score_json("赵六", "Python, Django", 91, "经验匹配")),
     ])
     res3 = ask_ai_to_screen(LOW_SCORE_RESUME, verbose=False)
@@ -705,7 +713,7 @@ def test_same_name_rate_limit():
     check("第 1 次确实调了模型", len(m1.requests) == 1, len(m1.requests))
 
     # ---- 第 2 次：同名但内容不同，仍允许分析 ----
-    m2 = install_scripted_model([
+    m2 = install_scripted_model([  # noqa: F841 - 保留脚本结构，便于调试
         final(score_json("张三", "FastAPI, Docker", 66, "技能匹配度一般")),
     ])
     r2 = ask_ai_to_screen(ZHANGSAN_B, verbose=False)
@@ -731,7 +739,7 @@ def test_same_name_rate_limit():
           db.rejected_rows() == [], db.rejected_rows())
 
     # ---- 补充：同一份简历连提交 3 次（内容相同）也必须被第 3 次拦住 ----
-    db2 = install_fake_db()
+    db2 = install_fake_db()  # noqa: F841 - 保留脚本结构，便于调试
     install_scripted_model([final(score_json("张三", "Python, MySQL", 88, "基础扎实，建议面试"))])
     x1 = ask_ai_to_screen(REPEAT_RESUME, verbose=False)
     sx1, dx1 = validate_ai_payload(x1, REPEAT_RESUME)
