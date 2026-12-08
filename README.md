@@ -145,17 +145,38 @@ RATE_LIMIT_BACKEND=redis
 RATE_LIMIT_MAX_ANALYSES=2
 RATE_LIMIT_WINDOW_MINUTES=60
 CACHE_ENABLED=true
-EMBEDDING_PROVIDER=auto          # auto / disabled / fake / openai_compatible
-EMBEDDING_API_BASE=
-EMBEDDING_API_KEY=
-EMBEDDING_MODEL=
-EMBEDDING_DIM=1024
 SEMANTIC_DEDUP_MODE=enforce
 SEMANTIC_DEDUP_THRESHOLD=0.92
 WEB_PASSWORD=change-me-web
+
+# 千问 Embedding（阿里云百炼，OpenAI 兼容模式）
+EMBEDDING_PROVIDER=openai_compatible
+EMBEDDING_API_BASE=https://dashscope.aliyuncs.com/compatible-mode/v1
+EMBEDDING_API_KEY=               # 填你的百炼 API Key；也支持 DASHSCOPE_API_KEY
+EMBEDDING_MODEL=text-embedding-v4
+EMBEDDING_DIM=1024
+EMBEDDING_BATCH_SIZE=10          # text-embedding-v4/v3 单次最多 10 行
 ```
 
-> DeepSeek API 文档未提供 embeddings 接口；语义查重必须另配 OpenAI 兼容 Embedding 服务。`EMBEDDING_PROVIDER=fake` 仅用于测试，生产环境会自动禁用。
+### 3.4 千问 Embedding 配置（后面填 Key 即可）
+
+1. 在阿里云百炼控制台创建 API Key；
+2. 把 Key 填到 `.env` 的 `EMBEDDING_API_KEY`（或 `DASHSCOPE_API_KEY`）；
+3. 默认使用 `text-embedding-v4`、1024 维；模型也支持 2048/1536/768/512 等维度，但 **`EMBEDDING_DIM` 必须与模型输出维度、Redis 索引维度一致**；
+4. 修改维度后执行：
+
+```bash
+python scripts/reindex_vectors.py --recreate
+# 并清理旧 Embedding 缓存（或提升 CACHE_VERSION）
+```
+
+- 华北2（北京）建议使用百炼业务空间专属域名：
+  `https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1`
+- 旧域名 `https://dashscope.aliyuncs.com/compatible-mode/v1` 仍可用。
+- 配置后可访问 `GET /health`，`checks.vector.enabled/search_module/index_ready` 应为 `true`。
+- 官方接口说明：[OpenAI Embedding 接口兼容](https://help.aliyun.com/zh/model-studio/embedding-interfaces-compatible-with-openai)
+
+> DeepSeek API 文档未提供 embeddings 接口；语义查重使用上面的千问 Embedding。`EMBEDDING_PROVIDER=fake` 仅用于测试，生产环境会自动禁用。
 
 ---
 

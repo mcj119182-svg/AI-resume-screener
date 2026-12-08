@@ -34,6 +34,17 @@ def test_auto_embedding_provider_requires_key_and_model():
     assert missing.resolved_embedding_provider == "disabled"
 
 
+def test_dashscope_api_key_alias():
+    settings = Settings.from_env({
+        "EMBEDDING_PROVIDER": "openai_compatible",
+        "EMBEDDING_MODEL": "text-embedding-v4",
+        "DASHSCOPE_API_KEY": "test-key",
+        "EMBEDDING_API_BASE": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    })
+    assert settings.embedding_api_key == "test-key"
+    assert settings.resolved_embedding_provider == "openai_compatible"
+
+
 def test_fake_provider_is_disabled_in_production():
     settings = Settings.from_env({
         "APP_ENV": "production",

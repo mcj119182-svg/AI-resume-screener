@@ -132,7 +132,7 @@ class Settings:
     embedding_model: str = ""
     embedding_dim: int = 1024
     embedding_timeout: int = 15
-    embedding_batch_size: int = 16
+    embedding_batch_size: int = 10
     embedding_text_version: str = "v1"
 
     # ---- 语义查重 ----
@@ -265,11 +265,11 @@ class Settings:
             prompt_version=_env_str(e, "PROMPT_VERSION", "2026-12-08"),
             embedding_provider=provider,
             embedding_api_base=_env_str(e, "EMBEDDING_API_BASE"),
-            embedding_api_key=_env_str(e, "EMBEDDING_API_KEY"),
+            embedding_api_key=_env_str(e, "EMBEDDING_API_KEY") or _env_str(e, "DASHSCOPE_API_KEY"),
             embedding_model=_env_str(e, "EMBEDDING_MODEL"),
             embedding_dim=_env_int(e, "EMBEDDING_DIM", 1024, minimum=8, maximum=8192),
             embedding_timeout=_env_int(e, "EMBEDDING_TIMEOUT", 15, minimum=1, maximum=120),
-            embedding_batch_size=_env_int(e, "EMBEDDING_BATCH_SIZE", 16, minimum=1, maximum=128),
+            embedding_batch_size=_env_int(e, "EMBEDDING_BATCH_SIZE", 10, minimum=1, maximum=128),
             embedding_text_version=_env_str(e, "EMBEDDING_TEXT_VERSION", "v1"),
             semantic_dedup_mode=mode,
             semantic_dedup_threshold=_env_float(e, "SEMANTIC_DEDUP_THRESHOLD", 0.92, minimum=0.5, maximum=0.999),
