@@ -205,27 +205,27 @@ ruff check .
 |---|---|
 | `python test_agent.py` | **162 项通过，0 失败** |
 | `python p1_fix_test.py` | **ALL PASS** |
-| `pytest -m "not perf"` | **52 passed，1 skipped**（本机 Redis 8.12.1 + MySQL） |
+| `pytest -m "not perf"` | **53 passed，0 skipped**（Docker Redis 8.4.9 + MySQL） |
 | MySQL 集成测试 | **4 passed**（本地 `recruit_test`，root/root） |
-| Redis 限流/缓存集成测试 | **3 passed**（真实 Redis 8.12.1，见下） |
+| Redis 集成测试 | **4 passed**（Docker Redis 8.4.9，含 `FT._LIST` / 向量索引 / 并发限流 / 缓存 TTL） |
 | Ruff | **All checks passed** |
-| 向量检索集成测试 | **1 skipped**：Windows 版 Redis 8.12.1 未编译 Query Engine，CI 使用官方 `redis:8.4` 执行 |
-| Docker 镜像构建 | 本机 Docker Desktop/WSL 不可用，**未执行**；Compose 配置已通过 `docker compose config` |
+| Docker 镜像构建 | **成功**（`docker build`，本地 Python 3.13-slim 基础镜像） |
+| Docker Compose | **四服务全部 healthy**：api / ui / mysql / redis；API `/health` 200、UI `/_stcore/health` 返回 ok；用 `EMBEDDING_PROVIDER=fake` 验证时 `/health.vector` 为 `enabled=true / search_module=true / index_ready=true`（仅链路验证，不代表语义质量） |
 | GitHub Actions | 工作流已写入，**尚未推送，未声称已通过** |
 
 ### 真实性能采样（不是估算）
 
-环境：Windows、Python 3.13.5、MySQL 8.4.11、Redis **8.12.1**（Windows 社区构建，无 Query Engine 模块），
-300 次采样，结果文件：[`benchmarks/results/local-2026-12-08-redis8.json`](benchmarks/results/local-2026-12-08-redis8.json)。
+环境：Windows、Python 3.13.5、MySQL 8.4.11、Docker Redis **8.4.9**（官方镜像，含 Search），
+300 次采样，结果文件：[`benchmarks/results/local-2026-12-08-docker-redis8.json`](benchmarks/results/local-2026-12-08-docker-redis8.json)。
 
 | 指标 | 旧实现 | 新实现 |
 |---|---:|---:|
-| 限流 p50 | 20.131 ms（每次新建连接 + 2 次 MySQL COUNT） | **0.488 ms**（Redis Lua） |
-| 限流 p95 | 41.170 ms | **0.783 ms** |
-| 缓存命中 p50 | — | **0.170 ms** |
+| 限流 p50 | 21.855 ms（每次新建连接 + 2 次 MySQL COUNT） | **2.229 ms**（Redis Lua，经宿主端口映射） |
+| 限流 p95 | 42.440 ms | **2.934 ms** |
+| 缓存命中 p50 | — | **0.643 ms** |
 | 30 并发抢 2 个名额 | — | **allowed=2 / expected=2** |
 
-注意：这是本机微基准，**Windows 版 Redis 8.12.1 没有 Search 模块**，所以向量检索未在本机验证；官方 Linux `redis:8.4` 镜像内置 Search，CI 会先执行 `FT._LIST` 再跑向量集成测试。真实 Embedding 调用和端到端 LLM 延迟也未测。没有伪造任何数字。
+注意：这是本机微基准，Redis 通过 Docker 端口映射访问，包含网络/容器开销；**真实 Embedding 调用和端到端 LLM 延迟未测**。没有伪造任何数字。
 
 额外端到端验证：同一姓名连续 3 次 `precheck_resume`（真实 Redis + MySQL），结果为 `ok / ok / too_many_requests`，第三次 `backend=redis`、`count=2`，说明 Redis 限流与 MySQL 查重链路已接通。
 
@@ -288,8 +288,8 @@ ruff check .
 3. **UI 仍直接 import 后端函数**：与旧行为一致；`X-User-Id` 维度限流只对 FastAPI 调用生效。README 不再声称 UI 经过 FastAPI。
 4. **接口无鉴权**：`X-User-Id` 可伪造；生产需加 API 网关/鉴权。
 5. **Redis 8 许可证**：RSALv2 / SSPLv1 / AGPLv3 三选一；商用前请确认合规。
-6. **本地 Docker 未验证**：本机 Docker Desktop 依赖的 WSL 不可用；镜像构建与 Compose 运行请以 GitHub Actions 或你的 Docker 环境为准。
-7. **性能数据范围有限**：本机只用 Redis 5 验证了限流/缓存（见上表）；Redis 8 向量检索、真实 Embedding 调用和端到端 LLM 延迟未测。`scripts/benchmark.py` 可在有 Redis 8 的环境复跑，不虚构数字。
+6. **Docker 已在本机验证**：`docker build` 成功，Compose 四服务 healthy；GitHub Actions 仍需 push 后实际运行。
+7. **性能数据范围有限**：本机用 Docker Redis 8.4.9 测了限流/缓存/并发，见上表；真实 Embedding 调用和端到端 LLM 延迟未测。`scripts/benchmark.py` 可复跑，不虚构数字。
 
 ---
 
