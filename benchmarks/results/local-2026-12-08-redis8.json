@@ -1,0 +1,30 @@
+{
+  "generated_at": "2026-12-08T18:52:06+0800",
+  "python": "3.13.5",
+  "redis_version": "8.12.1",
+  "mysql_version": "8.4.11",
+  "iterations": 300,
+  "old_rate_limit_mysql": {
+    "count": 300,
+    "p50_ms": 20.131,
+    "p95_ms": 41.17,
+    "mean_ms": 23.666
+  },
+  "new_rate_limit_redis": {
+    "count": 300,
+    "p50_ms": 0.488,
+    "p95_ms": 0.783,
+    "mean_ms": 0.559
+  },
+  "cache_hit_redis": {
+    "count": 300,
+    "p50_ms": 0.17,
+    "p95_ms": 0.304,
+    "mean_ms": 0.184
+  },
+  "rate_limit_concurrency": {
+    "workers": 30,
+    "allowed": 2,
+    "expected": 2
+  }
+}

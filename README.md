@@ -205,27 +205,27 @@ ruff check .
 |---|---|
 | `python test_agent.py` | **162 项通过，0 失败** |
 | `python p1_fix_test.py` | **ALL PASS** |
-| `pytest -m "not perf"` | **52 passed，1 skipped**（本机 Redis 5 + MySQL） |
+| `pytest -m "not perf"` | **52 passed，1 skipped**（本机 Redis 8.12.1 + MySQL） |
 | MySQL 集成测试 | **4 passed**（本地 `recruit_test`，root/root） |
-| Redis 限流/缓存集成测试 | **3 passed**（真实 Redis，见下） |
+| Redis 限流/缓存集成测试 | **3 passed**（真实 Redis 8.12.1，见下） |
 | Ruff | **All checks passed** |
-| 向量检索集成测试 | **1 skipped**：本机 Redis 5 没有 Search 模块，CI 使用 Redis 8.4 执行 |
+| 向量检索集成测试 | **1 skipped**：Windows 版 Redis 8.12.1 未编译 Query Engine，CI 使用官方 `redis:8.4` 执行 |
 | Docker 镜像构建 | 本机 Docker Desktop/WSL 不可用，**未执行**；Compose 配置已通过 `docker compose config` |
 | GitHub Actions | 工作流已写入，**尚未推送，未声称已通过** |
 
 ### 真实性能采样（不是估算）
 
-环境：Windows、Python 3.13.5、MySQL 8.4.11、本机可用的 Redis **5.0.14.1**（无 Search 模块），
-300 次采样，结果文件：[`benchmarks/results/local-2026-12-08.json`](benchmarks/results/local-2026-12-08.json)。
+环境：Windows、Python 3.13.5、MySQL 8.4.11、Redis **8.12.1**（Windows 社区构建，无 Query Engine 模块），
+300 次采样，结果文件：[`benchmarks/results/local-2026-12-08-redis8.json`](benchmarks/results/local-2026-12-08-redis8.json)。
 
 | 指标 | 旧实现 | 新实现 |
 |---|---:|---:|
-| 限流 p50 | 19.765 ms（每次新建连接 + 2 次 MySQL COUNT） | **0.413 ms**（Redis Lua） |
-| 限流 p95 | 39.196 ms | **0.610 ms** |
-| 缓存命中 p50 | — | **0.104 ms** |
+| 限流 p50 | 20.131 ms（每次新建连接 + 2 次 MySQL COUNT） | **0.488 ms**（Redis Lua） |
+| 限流 p95 | 41.170 ms | **0.783 ms** |
+| 缓存命中 p50 | — | **0.170 ms** |
 | 30 并发抢 2 个名额 | — | **allowed=2 / expected=2** |
 
-注意：这是本机微基准，Redis 版本是 5（仅用于限流/缓存验证），**不能代表 Redis 8 向量检索性能**；向量检索、真实 Embedding 调用和端到端 LLM 延迟尚未测。没有伪造任何数字。
+注意：这是本机微基准，**Windows 版 Redis 8.12.1 没有 Search 模块**，所以向量检索未在本机验证；官方 Linux `redis:8.4` 镜像内置 Search，CI 会先执行 `FT._LIST` 再跑向量集成测试。真实 Embedding 调用和端到端 LLM 延迟也未测。没有伪造任何数字。
 
 额外端到端验证：同一姓名连续 3 次 `precheck_resume`（真实 Redis + MySQL），结果为 `ok / ok / too_many_requests`，第三次 `backend=redis`、`count=2`，说明 Redis 限流与 MySQL 查重链路已接通。
 
