@@ -37,57 +37,78 @@
     ask_ai_to_screen / validate_ai_payload / save_to_database
 """
 
-import os
 import hashlib
 import json
+import logging
 import re
+import time
 from collections import Counter
 from contextlib import asynccontextmanager, closing
 from datetime import datetime, timedelta
 
 import requests
-from fastapi import FastAPI
+from dotenv import load_dotenv
+from fastapi import FastAPI, Header, Response
 from pydantic import BaseModel, Field
 
+from cache import Cache, analysis_cache_payload, is_valid_analysis_payload, short_hash
+from metrics import METRICS
+from rate_limiter import RateLimiter, RateLimitSubject
 from recruit_db_helper import get_recruit_connection
-from dotenv import load_dotenv
+from redis_client import get_redis_client, reset_redis_client
+from semantic_dedup import build_semantic_dedup
+from settings import get_settings
+
+logger = logging.getLogger(__name__)
+
+load_dotenv()
+
+SETTINGS = get_settings()
+
 
 @asynccontextmanager
 async def _lifespan(_app):
-    """启动时补一次表/列（幂等）。失败也不影响服务启动，写入时会再重试。
+    """启动时补一次表/列（幂等），并尽力初始化 Redis 向量索引。
 
-    引用的是模块级的 ensure_schema，调用发生在服务真正启动时，此时一定已定义。
+    失败不影响服务启动：写入时会再重试，语义查重会降级。
     """
     ensure_schema()
+    try:
+        semantic = get_semantic_dedup()
+        if semantic.enabled:
+            semantic.vector_store.ensure_index()
+    except Exception as exc:
+        logger.warning("启动时初始化向量索引失败（不影响主流程）：%s", exc)
     yield
 
 
 app = FastAPI(lifespan=_lifespan)
 
-load_dotenv()
 
 class ResumeInput(BaseModel):
     # max_length 顺带挡住超长输入（token 费用/内存）
     resume_text: str = Field(..., max_length=20000)
+    job_id: int | None = Field(default=None, ge=1)
 
-
-API_KEY = os.getenv("API_KEY")
-
-API_URL = "https://api.deepseek.com/chat/completions"
-MODEL_NAME = "deepseek-chat"
-REQUEST_TIMEOUT = 30
-RESUME_MAX_CHARS = 8000
-AGENT_MAX_ROUNDS = 5          # 工具调用最大轮数，防止模型无限循环
 
 # ---------------------------------------------------------------------
-# 业务规则参数：查重 / 限流 / 质量门槛 集中在这里，方便调整
+# 兼容旧代码的模块级常量；新代码尽量直接读 SETTINGS
 # ---------------------------------------------------------------------
-DEDUP_DAYS = 3                 # 指纹相同且评估时间在 N 天内，才可能跳过
-DEDUP_SCORE = 80               # 且分数必须「大于」这个值才跳过
-RATE_LIMIT_WINDOW_MINUTES = 60  # 同名限流窗口：1 小时
-RATE_LIMIT_MAX_ANALYSES = 2    # 窗口内同名最多分析 2 次，超过即拒绝
-MIN_RESUME_CHARS = 20          # 规范化后的最少字数
-RESUME_HASH_LEN = 64           # SHA-256 十六进制长度
+API_KEY = SETTINGS.api_key
+
+API_URL = SETTINGS.api_url
+MODEL_NAME = SETTINGS.model_name
+REQUEST_TIMEOUT = SETTINGS.request_timeout
+RESUME_MAX_CHARS = SETTINGS.resume_max_chars
+AGENT_MAX_ROUNDS = SETTINGS.agent_max_rounds
+
+DEDUP_DAYS = SETTINGS.dedup_days
+DEDUP_SCORE = SETTINGS.dedup_score
+RATE_LIMIT_WINDOW_MINUTES = SETTINGS.rate_limit_window_minutes
+RATE_LIMIT_WINDOW_SECONDS = SETTINGS.rate_limit_window_seconds
+RATE_LIMIT_MAX_ANALYSES = SETTINGS.rate_limit_max_analyses
+MIN_RESUME_CHARS = SETTINGS.min_resume_chars
+RESUME_HASH_LEN = 64
 
 # ---------------------------------------------------------------------
 # 状态码规范（对外统一口径）
@@ -97,6 +118,7 @@ STATUS_SKIPPED = "skipped"
 STATUS_INVALID = "invalid_resume"
 STATUS_TOO_MANY = "too_many_requests"
 STATUS_DB_ERROR = "db_error"
+STATUS_AI_ERROR = "ai_error"
 
 # ask_ai_to_screen 仍然返回字符串（保持旧接口形态），用标记传达结论
 SKIP_MARKER = "[自动跳过]"
@@ -110,6 +132,59 @@ UNATTRIBUTABLE_NAMES = ("", "未知", "unknown", "none", "null", "n/a", "na", "�
 REASON_AI_REJECTED = "ai_rejected"
 REASON_SKIPPED = "skipped"
 REASON_INVALID = "invalid_resume"
+
+
+# =====================================================================
+# 零、服务单例（Redis / 限流 / 缓存 / 语义）
+# =====================================================================
+
+_redis_client = None
+_rate_limiter = None
+_cache = None
+_semantic = None
+
+
+def get_redis():
+    global _redis_client
+    if _redis_client is None:
+        _redis_client = get_redis_client(SETTINGS)
+    return _redis_client
+
+
+def get_rate_limiter() -> RateLimiter:
+    global _rate_limiter
+    if _rate_limiter is None:
+        _rate_limiter = RateLimiter(
+            get_redis(),
+            SETTINGS,
+            db_counter=count_recent_analyses,
+            metrics=METRICS,
+        )
+    return _rate_limiter
+
+
+def get_cache() -> Cache:
+    global _cache
+    if _cache is None:
+        _cache = Cache(get_redis(), SETTINGS, METRICS)
+    return _cache
+
+
+def get_semantic_dedup():
+    global _semantic
+    if _semantic is None:
+        _semantic = build_semantic_dedup(SETTINGS, get_redis())
+    return _semantic
+
+
+def reset_services() -> None:
+    """测试用：释放 Redis 客户端并重建所有依赖它的单例。"""
+    global _redis_client, _rate_limiter, _cache, _semantic
+    reset_redis_client()
+    _redis_client = None
+    _rate_limiter = None
+    _cache = None
+    _semantic = None
 
 
 # =====================================================================
@@ -266,29 +341,52 @@ def count_recent_analyses(name, window_minutes=RATE_LIMIT_WINDOW_MINUTES):
     return total
 
 
-def log_rejected(name, reason, resume_hash=None, raw_score=None):
+def log_rejected(name, reason, resume_hash=None, raw_score=None,
+                 similarity=None, matched_hash=None):
     """写一条 rejected_logs，用于统计误拒率。
 
     只记录「真的走完流程但被拒/被跳过」的请求（AI 判不像简历、分数 0、查重跳过）；
     质量门槛（<20 字 / 纯数字 / 乱码）在调用 API 之前就被拦下，不写日志，
     免得把「垃圾输入的拒绝」混进误拒率的分母里。
 
+    similarity / matched_hash 是 v3 新增列，用于语义查重审计。
+    老库没有这两列时自动退回旧 INSERT，不让审计失败影响主流程。
+
     返回 True/False，不抛异常（写日志失败不该影响主流程）。
     """
-    sql = ("INSERT INTO rejected_logs (name, reason, resume_hash, raw_score, create_time) "
-           "VALUES (%s, %s, %s, %s, %s)")
-    params = (
+    base_params = (
         (str(name or "").strip() or "未知")[:50],
         str(reason or "")[:255],
         (str(resume_hash)[:RESUME_HASH_LEN] if resume_hash else None),
         (int(raw_score) if isinstance(raw_score, (int, float)) else None),
         _now_str(),
     )
+    sql_v3 = (
+        "INSERT INTO rejected_logs "
+        "(name, reason, resume_hash, raw_score, create_time, similarity, matched_hash) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s)"
+    )
+    params_v3 = base_params + (
+        (round(float(similarity), 4) if isinstance(similarity, (int, float)) else None),
+        (str(matched_hash)[:RESUME_HASH_LEN] if matched_hash else None),
+    )
+    sql_v2 = (
+        "INSERT INTO rejected_logs (name, reason, resume_hash, raw_score, create_time) "
+        "VALUES (%s, %s, %s, %s, %s)"
+    )
     conn = None
     try:
         conn = get_recruit_connection()
         with closing(conn.cursor()) as cursor:
-            cursor.execute(sql, params)
+            try:
+                cursor.execute(sql_v3, params_v3)
+            except Exception as exc:
+                text = str(exc).lower()
+                if ("similarity" in text or "matched_hash" in text
+                        or "unknown column" in text or "no column" in text):
+                    cursor.execute(sql_v2, base_params)
+                else:
+                    raise
         conn.commit()
         return True
     except Exception as e:
@@ -423,7 +521,9 @@ def query_candidate_history(name, normalized_hash=None, enforce_rate_limit=True)
     supplied_hash = str(normalized_hash or "").strip().lower() or None
 
     # ---- 规则 1：同名限流（与内容无关，先判）----
-    recent_count = count_recent_analyses(name)
+    # 预检已经通过 Redis 原子占用名额时传 enforce_rate_limit=False，
+    # 这里就不该再打两次 MySQL COUNT；直接调用工具时仍保留旧行为。
+    recent_count = count_recent_analyses(name) if enforce_rate_limit else 0
     if enforce_rate_limit and is_attributable_name(name) and recent_count >= RATE_LIMIT_MAX_ANALYSES:
         return {
             "status": STATUS_TOO_MANY,
@@ -705,15 +805,81 @@ AGENT_SYSTEM_PROMPT = """你是一个招聘初筛 Agent，可以调用工具来�
 }
 
 
-def build_user_prompt(resume_text, normalized_hash=None):
+def get_job(job_id=None):
+    """读取岗位 JD。
+
+    优先读 job_descriptions 表并缓存；表不存在/查询失败时回退到环境变量
+    DEFAULT_JD_TEXT，保证老库和最小部署也能启动。
+    """
+    try:
+        job_id = int(job_id or SETTINGS.default_job_id)
+    except (TypeError, ValueError):
+        job_id = SETTINGS.default_job_id
+
+    fallback = {
+        "id": job_id,
+        "title": "默认岗位",
+        "content": SETTINGS.default_jd_text,
+        "version": 0,
+        "source": "env",
+    }
+    cache = get_cache()
+    key = cache.jd_key(job_id, "current")
+    cached = cache.get_json(key, namespace="jd")
+    if cached and cached.get("content"):
+        return cached
+
+    conn = None
+    try:
+        conn = get_recruit_connection()
+        with closing(conn.cursor()) as cursor:
+            cursor.execute(
+                "SELECT id, title, content, version FROM job_descriptions "
+                "WHERE id = %s AND is_active = 1 LIMIT 1",
+                (job_id,),
+            )
+            row = cursor.fetchone()
+        if row:
+            job = {
+                "id": int(row[0]),
+                "title": str(row[1] or "默认岗位"),
+                "content": str(row[2] or SETTINGS.default_jd_text),
+                "version": int(row[3] or 0),
+                "source": "mysql",
+            }
+            cache.set_json(key, job, SETTINGS.cache_jd_ttl, namespace="jd")
+            return job
+    except Exception as exc:
+        logger.debug("读取 job_descriptions 失败，使用默认 JD：%s", exc)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return fallback
+
+
+def get_job_and_hash(job_id=None):
+    job = get_job(job_id)
+    return job, short_hash(job.get("content") or SETTINGS.default_jd_text, 16)
+
+
+def build_user_prompt(resume_text, normalized_hash=None, job_id=None):
+    job = get_job(job_id)
     hash_line = ""
     if normalized_hash:
         hash_line = "【简历指纹 normalized_hash】：%s\n\n" % normalized_hash
     return (
-        "【岗位要求】：熟悉Python、MySQL，有AI项目经验优先。\n\n"
+        "【岗位名称】：%s\n\n"
+        "【岗位要求】：%s\n\n"
         "%s"
         "【候选人简历】：\n<resume>\n%s\n</resume>\n\n"
-        "请按系统提示的流程处理这份简历。" % (hash_line, str(resume_text or "")[:RESUME_MAX_CHARS])
+        "请按系统提示的流程处理这份简历。"
+        % (job.get("title") or "默认岗位",
+           job.get("content") or SETTINGS.default_jd_text,
+           hash_line,
+           str(resume_text or "")[:RESUME_MAX_CHARS])
     )
 
 
@@ -814,13 +980,22 @@ def _skipped_result(name, history=None):
     }
 
 
-def _too_many_result(name=None, recent_count=None):
+def _too_many_result(name=None, recent_count=None, decision=None):
     """限流时的返回值：同样保持与打分结果同构，便于前端/接口原样带出原因。"""
+    limit = int(decision.limit) if decision is not None else RATE_LIMIT_MAX_ANALYSES
+    scope = decision.scope if decision is not None else "name"
+    backend = decision.backend if decision is not None else "db"
     count_text = "%s 次" % recent_count if recent_count is not None else "超过上限"
+    if scope == "user":
+        subject = "该用户"
+    elif scope == "business":
+        subject = "该业务标识"
+    else:
+        subject = "该候选人姓名"
     reason = (
-        "该候选人姓名在最近 %d 分钟内已被分析 %s（上限 %d 次），"
+        "%s在最近 %d 分钟内已被分析 %s（上限 %d 次），"
         "本次已限流，未调用 AI、未写入数据库。"
-        % (RATE_LIMIT_WINDOW_MINUTES, count_text, RATE_LIMIT_MAX_ANALYSES)
+        % (subject, RATE_LIMIT_WINDOW_MINUTES, count_text, limit)
     )
     return {
         "name": (name or "未知"),
@@ -832,7 +1007,10 @@ def _too_many_result(name=None, recent_count=None):
         "reason": "rate_limited",
         "recent_analyses_1h": recent_count,
         "window_minutes": RATE_LIMIT_WINDOW_MINUTES,
-        "max_analyses": RATE_LIMIT_MAX_ANALYSES,
+        "max_analyses": limit,
+        "rate_limit_scope": scope,
+        "rate_limit_backend": backend,
+        "rate_limit_degraded": bool(decision.degraded) if decision is not None else False,
     }
 
 
@@ -872,16 +1050,52 @@ def _find_skill_list(messages):
     return None
 
 
-def precheck_resume(resume_text, verbose=True, enforce_rate_limit=True):
-    """服务端确定性预检：质量门槛 → 同名限流 → 指纹查重（全都不消耗 API）。
+def _build_rate_limit_subjects(name, user_id=None, business_id=None):
+    subjects = []
+    if is_attributable_name(name):
+        subjects.append(RateLimitSubject("name", name, RATE_LIMIT_MAX_ANALYSES))
+    if user_id:
+        subjects.append(RateLimitSubject("user", str(user_id)[:128], SETTINGS.rate_limit_max_user))
+    if business_id:
+        subjects.append(RateLimitSubject("business", str(business_id)[:128],
+                                         SETTINGS.rate_limit_max_business))
+    return subjects
 
-    返回 dict：
-      {"status": ok|invalid_resume|too_many_requests|skipped,
-       "name": str, "resume_hash": str|None, "reason": str|None,
-       "info": dict|None, "history": dict|None}
 
-    业务规则（质量门槛 / 限流 / 查重）不该由模型来决定要不要执行，
-    所以这一层完全不依赖模型是否愿意调用工具。
+def _semantic_skipped_result(name, history, semantic):
+    view = dict(history or {})
+    view["normalized_hash"] = semantic.matched_hash
+    view["hash_match_score"] = semantic.matched_score
+    view["hash_match_days_ago"] = semantic.matched_age_days
+    info = _skipped_result(name, view)
+    info.update({
+        "skip_reason": "semantic_duplicate",
+        "semantic": True,
+        "similarity": round(float(semantic.similarity), 4),
+        "matched_hash": semantic.matched_hash,
+        "similar_resumes": semantic.similar_resumes,
+    })
+    info["ai_review"] = (
+        "该候选人最近 %s 天内提交过语义高度相似的简历（相似度 %.2f，历史分数 %s 分，"
+        "高于 %d 分），已自动跳过重复评估。"
+        % (round(float(semantic.matched_age_days or 0), 2), semantic.similarity,
+           semantic.matched_score, DEDUP_SCORE)
+    )
+    return info
+
+
+def precheck_resume(resume_text, verbose=True, enforce_rate_limit=True,
+                    user_id=None, business_id=None, job_id=None):
+    """服务端确定性预检：质量门槛 → 限流 → SHA-256 → 缓存 → 语义查重。
+
+    返回 dict 中新增：
+      * rate_limit: 限流决策（backend / remaining / degraded）
+      * rate_limit_slots: 已占用的名额，模型失败时用于回滚
+      * semantic: 语义查重结果（含相似简历）
+      * cached_result: 命中分析缓存时的结果
+      * job / jd_hash: 本次使用的岗位与 JD 内容哈希
+
+    所有规则都不依赖模型是否愿意调用工具。
     """
     normalized, bad_reason = check_resume_quality(resume_text)
     result = {
@@ -891,6 +1105,13 @@ def precheck_resume(resume_text, verbose=True, enforce_rate_limit=True):
         "reason": None,
         "info": None,
         "history": None,
+        "rate_limit": None,
+        "rate_limit_slots": [],
+        "semantic": None,
+        "cached_result": None,
+        "cache_hit": False,
+        "job": None,
+        "jd_hash": None,
     }
 
     if bad_reason:
@@ -904,46 +1125,84 @@ def precheck_resume(resume_text, verbose=True, enforce_rate_limit=True):
 
     name = _candidate_name_from_resume(resume_text)
     result["name"] = name
+    job, jd_hash = get_job_and_hash(job_id)
+    result["job"] = job
+    result["jd_hash"] = jd_hash
+
+    # ---- 限流：按姓名 / 用户 / 业务标识，Redis Lua 原子占用 ----
+    subjects = _build_rate_limit_subjects(name, user_id, business_id)
+    if enforce_rate_limit and subjects:
+        decision = get_rate_limiter().acquire(subjects)
+        result["rate_limit"] = decision.to_dict()
+        result["rate_limit_slots"] = list(decision.slots)
+        if not decision.allowed:
+            result["status"] = STATUS_TOO_MANY
+            result["reason"] = "rate_limited"
+            result["info"] = _too_many_result(name, decision.count, decision=decision)
+            if verbose:
+                print("   ⛔ 预检命中限流：scope=%s count=%s limit=%s backend=%s"
+                      % (decision.scope, decision.count, decision.limit, decision.backend))
+            return result
+        if decision.degraded and verbose:
+            print("   ⚠️ 限流降级到 backend=%s：%s" % (decision.backend, decision.error))
+
     if not name:
         if verbose:
-            print("   · 预检：没能从简历里识别出姓名，跳过查重预检")
-        return result
-
-    history = query_candidate_history(name, result["resume_hash"],
-                                      enforce_rate_limit=enforce_rate_limit)
-    if verbose:
-        print("   · 预检：query_candidate_history(%s) → status=%s found=%s latest_score=%s"
-              % (name, history.get("status"), history.get("found"), history.get("latest_score")))
-        if history.get("warning"):
-            print("   ⚠️ %s" % history["warning"])
-
-    if history.get("error"):
-        # 查不了就当没历史，继续正常流程，但要让日志能看出来
-        result["history"] = history
-        return result
-
-    if history.get("status") == STATUS_TOO_MANY:
-        result["status"] = STATUS_TOO_MANY
-        result["reason"] = "rate_limited"
-        result["info"] = _too_many_result(name, history.get("recent_analyses_1h"))
+            print("   · 预检：没能从简历里识别出姓名，跳过精确/语义查重")
+    else:
+        history = query_candidate_history(name, result["resume_hash"],
+                                          enforce_rate_limit=False)
         result["history"] = history
         if verbose:
-            print("   ⛔ 预检命中限流：%s 最近 %d 分钟内已被分析 %s 次，不调用 AI"
-                  % (name, RATE_LIMIT_WINDOW_MINUTES, history.get("recent_analyses_1h")))
-        return result
+            print("   · 预检：query_candidate_history(%s) → status=%s found=%s latest_score=%s"
+                  % (name, history.get("status"), history.get("found"), history.get("latest_score")))
+            if history.get("warning"):
+                print("   ⚠️ %s" % history["warning"])
 
-    if history.get("status") == STATUS_SKIPPED:
-        info = _skipped_result(name, history)
-        result["status"] = STATUS_SKIPPED
-        result["reason"] = "recent_high_score"
-        result["info"] = info
-        result["history"] = history
-        if verbose:
-            print("   ✅ 预检命中查重规则：%s 最近 %s 天前提交过同内容简历（%s 分），直接跳过"
-                  % (name, history.get("hash_match_days_ago"), history.get("hash_match_score")))
-        return result
+        if history.get("error"):
+            # 查不了就当没历史，继续正常流程，但要让日志能看出来
+            pass
+        elif history.get("status") == STATUS_SKIPPED:
+            info = _skipped_result(name, history)
+            result["status"] = STATUS_SKIPPED
+            result["reason"] = "recent_high_score"
+            result["info"] = info
+            if verbose:
+                print("   ✅ 预检命中 SHA-256 查重：%s 最近 %s 天前提交过同内容简历（%s 分），直接跳过"
+                      % (name, history.get("hash_match_days_ago"), history.get("hash_match_score")))
+            return result
 
-    result["history"] = history
+    # ---- 分析结果缓存：内容 + JD + 模型 + Prompt 版本都相同才命中 ----
+    cache = get_cache()
+    if cache.enabled and result["resume_hash"] and jd_hash:
+        key = cache.analysis_key(result["resume_hash"], jd_hash)
+        payload = cache.get_json(key, namespace="analysis")
+        if is_valid_analysis_payload(payload, result["resume_hash"], jd_hash):
+            data = dict(payload["data"])
+            data["cached"] = True
+            data["cache_age_seconds"] = max(0, int(time.time()) - int(payload.get("cached_at") or 0))
+            result["cached_result"] = data
+            result["cache_hit"] = True
+            if verbose:
+                print("   ⚡ 预检命中分析缓存，跳过模型调用")
+            return result
+
+    # ---- 语义查重：SHA-256 未命中时才走 ----
+    if name:
+        semantic = get_semantic_dedup()
+        sem_result = semantic.check(name, resume_text, result["resume_hash"] or "")
+        result["semantic"] = sem_result.to_dict()
+        if sem_result.skipped:
+            result["status"] = STATUS_SKIPPED
+            result["reason"] = "semantic_duplicate"
+            result["info"] = _semantic_skipped_result(name, result["history"], sem_result)
+            if verbose:
+                print("   ✅ 预检命中语义查重：similarity=%.4f matched=%s"
+                      % (sem_result.similarity, (sem_result.matched_hash or "")[:12]))
+            return result
+        if sem_result.would_skip and verbose:
+            print("   · 语义 shadow：would_skip similarity=%.4f" % sem_result.similarity)
+
     return result
 
 
@@ -958,7 +1217,7 @@ def precheck_history_skip(resume_text, verbose=True):
     return info, pre["history"]
 
 
-def ask_ai_to_screen(resume_text, verbose=True):
+def ask_ai_to_screen(resume_text, verbose=True, user_id=None, business_id=None, job_id=None):
     """Agent 入口：先做确定性预检，再让模型自主决定调用哪些工具。
 
     返回值（与改造前保持兼容，都是字符串）：
@@ -967,24 +1226,46 @@ def ask_ai_to_screen(resume_text, verbose=True):
       - 同名限流时的 TOO_MANY_MARKER（"[限流]"）
       - 简历质量不达标时的 INVALID_MARKER（"[无效简历]"）
       - 失败时返回 None
+
+    预检命中缓存时直接返回缓存结果，不调用模型。
     """
     text = "" if resume_text is None else str(resume_text)
     if not text.strip():
         return INVALID_MARKER
 
     # ---- 第 0 步：服务端强制预检（质量门槛 / 限流 / 查重，都不花钱）----
-    pre = precheck_resume(text, verbose=verbose)
+    pre = precheck_resume(text, verbose=verbose, user_id=user_id,
+                          business_id=business_id, job_id=job_id)
     if pre["status"] == STATUS_INVALID:
         # 质量门槛拦下的垃圾输入不写 rejected_logs（避免污染误拒率统计）
         return INVALID_MARKER
     if pre["status"] == STATUS_TOO_MANY:
         return TOO_MANY_MARKER
     if pre["status"] == STATUS_SKIPPED:
-        log_rejected(pre["name"], "%s:%s" % (REASON_SKIPPED, pre["reason"]),
-                     pre["resume_hash"], (pre["info"] or {}).get("match_score"))
+        info = pre.get("info") or {}
+        log_rejected(
+            pre["name"],
+            "%s:%s" % (REASON_SKIPPED, pre["reason"]),
+            pre["resume_hash"],
+            info.get("match_score"),
+            similarity=info.get("similarity"),
+            matched_hash=info.get("matched_hash"),
+        )
         return SKIP_MARKER
+    if pre.get("cached_result"):
+        return json.dumps(pre["cached_result"], ensure_ascii=False)
 
     history = pre["history"]
+
+    def _release_and_none(message=None):
+        try:
+            get_rate_limiter().release(pre.get("rate_limit_slots"))
+        except Exception:
+            pass
+        if message and verbose:
+            print(message)
+        return None
+
     if verbose:
         print("⏳ Agent 启动（模型：%s，可用工具：%s）" % (MODEL_NAME, "、".join(TOOL_NAMES)))
 
@@ -997,7 +1278,7 @@ def ask_ai_to_screen(resume_text, verbose=True):
 
     messages = [
         {"role": "system", "content": AGENT_SYSTEM_PROMPT},
-        {"role": "user", "content": build_user_prompt(text, pre["resume_hash"]) + history_hint},
+        {"role": "user", "content": build_user_prompt(text, pre["resume_hash"], job_id) + history_hint},
     ]
     seen_calls = set()        # 既用于日志，也用于判断「查重是否已经做过」
     tool_decision = None      # 模型自己调工具时拿到的结论（skipped / too_many_requests）
@@ -1050,9 +1331,7 @@ def ask_ai_to_screen(resume_text, verbose=True):
             # ---- 分支 B：模型给出最终回答 ----
             content = (msg.get("content") or "").strip()
             if not content:
-                if verbose:
-                    print("   ⚠️ 模型返回空内容")
-                return None
+                return _release_and_none("   ⚠️ 模型返回空内容")
 
             # 限流优先级最高：服务端或工具已经判定限流，模型不许再打分
             if TOO_MANY_MARKER in content or tool_decision == STATUS_TOO_MANY:
@@ -1064,21 +1343,33 @@ def ask_ai_to_screen(resume_text, verbose=True):
                 # 兜底校验：模型说了跳过，但它到底查没查过历史？
                 if (SKIP_MARKER in content and "query_candidate_history" not in seen_calls
                         and tool_decision != STATUS_SKIPPED):
-                    if verbose:
-                        print("   ⚠️ 模型声称跳过但没查历史，本次调用不接受跳过")
-                    return None
+                    return _release_and_none("   ⚠️ 模型声称跳过但没查历史，本次调用不接受跳过")
                 if verbose:
                     print("   ✅ 命中查重规则，自动跳过：%s" % SKIP_MARKER)
-                log_rejected(pre["name"], "%s:recent_high_score" % REASON_SKIPPED,
-                             pre["resume_hash"], (pre["info"] or {}).get("match_score"))
+                info = pre.get("info") or {}
+                log_rejected(
+                    pre["name"],
+                    "%s:%s" % (REASON_SKIPPED, pre.get("reason") or "recent_high_score"),
+                    pre["resume_hash"],
+                    info.get("match_score"),
+                    similarity=info.get("similarity"),
+                    matched_hash=info.get("matched_hash"),
+                )
                 return SKIP_MARKER
 
             # 工具已经给出「跳过」结论，模型却还想打分 → 服务端强制跳过
             if history and history.get("status") == STATUS_SKIPPED:
                 if verbose:
                     print("   ⚠️ 模型未按查重规则跳过，服务端强制跳过")
-                log_rejected(pre["name"], "%s:recent_high_score" % REASON_SKIPPED,
-                             pre["resume_hash"], history.get("hash_match_score"))
+                info = pre.get("info") or {}
+                log_rejected(
+                    pre["name"],
+                    "%s:%s" % (REASON_SKIPPED, pre.get("reason") or "recent_high_score"),
+                    pre["resume_hash"],
+                    info.get("match_score") or history.get("hash_match_score"),
+                    similarity=info.get("similarity"),
+                    matched_hash=info.get("matched_hash"),
+                )
                 return SKIP_MARKER
 
             return _clean_json_text(content)
@@ -1089,17 +1380,13 @@ def ask_ai_to_screen(resume_text, verbose=True):
         return json.dumps(_skipped_result(None), ensure_ascii=False)
 
     except requests.HTTPError as e:
-        print("❌ AI 请求失败（HTTP）：%s" % e)
-        return None
+        return _release_and_none("❌ AI 请求失败（HTTP）：%s" % e)
     except requests.RequestException as e:
-        print("❌ AI 请求失败（网络）：%s" % e)
-        return None
+        return _release_and_none("❌ AI 请求失败（网络）：%s" % e)
     except (KeyError, ValueError, TypeError) as e:
-        print("❌ AI 响应结构异常：%s" % e)
-        return None
+        return _release_and_none("❌ AI 响应结构异常：%s" % e)
     except Exception as e:
-        print("❌ Agent 执行失败：%s" % e)
-        return None
+        return _release_and_none("❌ Agent 执行失败：%s" % e)
 
 
 # =====================================================================
@@ -1184,10 +1471,11 @@ def validate_ai_payload(ai_result, resume_text=None):
     if isinstance(ai_result, str) and TOO_MANY_MARKER in ai_result:
         info = None
         if resume_text:
-            # 这里要开限流判定：才能拿到窗口内的真实次数，用于展示原因
-            pre = precheck_resume(resume_text, verbose=False, enforce_rate_limit=True)
-            if pre["status"] == STATUS_TOO_MANY:
-                info = pre["info"]
+            # 只读 peek，不能再次 acquire，否则会把一次拒绝重复计费/计数
+            name = _candidate_name_from_resume(resume_text)
+            subjects = _build_rate_limit_subjects(name)
+            peek = get_rate_limiter().peek(subjects) if subjects else {}
+            info = _too_many_result(name, peek.get("count"))
         return STATUS_TOO_MANY, info or _too_many_result()
 
     # 0.1) 质量门槛标记：ask_ai_to_screen 已经拦过，这里只做状态转换（不重复写日志）
@@ -1258,13 +1546,18 @@ def validate_ai_payload(ai_result, resume_text=None):
                      score)
         return STATUS_INVALID, None
 
-    return STATUS_OK, {
+    validated = {
         "name": name[:40],
         "skills": skills_str[:500],
         "match_score": score,
         "ai_review": ai_review[:500],
         "resume_hash": resume_fingerprint(resume_text) if resume_text else "",
     }
+    # 缓存/语义的元信息不是模型产物，但要透传给前端
+    for key in ("cached", "cache_age_seconds", "similar_resumes", "semantic"):
+        if key in data:
+            validated[key] = data[key]
+    return STATUS_OK, validated
 
 
 # =====================================================================
@@ -1279,43 +1572,98 @@ INSERT_CANDIDATE_SQL = (
 
 CREATE_REJECTED_LOGS_SQL = """
 CREATE TABLE IF NOT EXISTS rejected_logs (
-    id          BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键',
-    name        VARCHAR(50)              DEFAULT NULL COMMENT '候选人姓名',
-    reason      VARCHAR(255)    NOT NULL             COMMENT '拒绝原因，如 ai_rejected:zero_score / skipped:recent_high_score',
-    resume_hash CHAR(64)                 DEFAULT NULL COMMENT '简历指纹（规范化后 SHA-256）',
-    raw_score   INT                      DEFAULT NULL COMMENT 'AI 原始分数（没有则为 NULL）',
-    create_time DATETIME                 DEFAULT CURRENT_TIMESTAMP COMMENT '记录时间',
+    id           BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键',
+    name         VARCHAR(50)              DEFAULT NULL COMMENT '候选人姓名',
+    reason       VARCHAR(255)    NOT NULL             COMMENT '拒绝原因，如 ai_rejected:zero_score / skipped:recent_high_score',
+    resume_hash  CHAR(64)                 DEFAULT NULL COMMENT '简历指纹（规范化后 SHA-256）',
+    raw_score    INT                      DEFAULT NULL COMMENT 'AI 原始分数（没有则为 NULL）',
+    create_time  DATETIME                 DEFAULT CURRENT_TIMESTAMP COMMENT '记录时间',
+    similarity   DECIMAL(5,4)             DEFAULT NULL COMMENT '语义相似度 0-1',
+    matched_hash CHAR(64)                 DEFAULT NULL COMMENT '命中的历史简历指纹',
     PRIMARY KEY (id),
     KEY idx_name_time (name, create_time),
-    KEY idx_hash (resume_hash)
+    KEY idx_hash (resume_hash),
+    KEY idx_matched_hash (matched_hash)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci
   COMMENT = '被拒绝/被跳过的请求，用于统计误拒率'
+"""
+
+CREATE_JOB_DESCRIPTIONS_SQL = """
+CREATE TABLE IF NOT EXISTS job_descriptions (
+    id          BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '岗位 ID',
+    title       VARCHAR(100)    NOT NULL             COMMENT '岗位名称',
+    content     TEXT            NOT NULL             COMMENT '岗位 JD 原文',
+    version     INT             NOT NULL DEFAULT 1   COMMENT '版本号，更新时递增',
+    is_active   TINYINT(1)      NOT NULL DEFAULT 1   COMMENT '是否启用',
+    updated_at  DATETIME        DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (id),
+    KEY idx_active (is_active)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci
+  COMMENT = '岗位 JD，供缓存与多岗位扩展'
 """
 
 _SCHEMA_READY = False
 
 
 def ensure_schema(force=False):
-    """幂等地补齐 v2 需要的表/列：rejected_logs 表 + candidates.resume_hash。
+    """幂等地补齐 v3 需要的表/列。
 
-    调用时机：应用启动、显式 --migrate、以及写入时撞上 Unknown column 的自愈重试。
-    任何失败都只打日志不抛异常（真缺列时上层会如实返回 db_error）。
+    v2：rejected_logs + candidates.resume_hash
+    v3：rejected_logs.similarity / matched_hash、job_descriptions
+    多 worker 同时启动时用 MySQL GET_LOCK 串行化，避免并发 DDL。
     """
     global _SCHEMA_READY
     if _SCHEMA_READY and not force:
         return True
 
     conn = None
+    got_lock = False
     try:
         conn = get_recruit_connection()
         with closing(conn.cursor()) as cursor:
+            try:
+                cursor.execute("SELECT GET_LOCK('ai_screener_schema_v3', 10)")
+                row = cursor.fetchone()
+                got_lock = bool(row and int(row[0] or 0) == 1)
+            except Exception:
+                got_lock = False
+            if not got_lock:
+                print("⚠️ 未拿到数据库迁移锁，跳过本次 ensure_schema（写入时会再试）")
+                return False
+
             cursor.execute(CREATE_REJECTED_LOGS_SQL)
+            cursor.execute(CREATE_JOB_DESCRIPTIONS_SQL)
+
             cursor.execute("SHOW COLUMNS FROM candidates LIKE 'resume_hash'")
             if not cursor.fetchall():
                 cursor.execute(
                     "ALTER TABLE candidates ADD COLUMN resume_hash CHAR(64) DEFAULT NULL "
                     "COMMENT '简历指纹（规范化后 SHA-256），用于内容查重'")
                 cursor.execute("CREATE INDEX idx_name_hash ON candidates (name, resume_hash)")
+
+            cursor.execute("SHOW COLUMNS FROM rejected_logs LIKE 'similarity'")
+            if not cursor.fetchall():
+                cursor.execute(
+                    "ALTER TABLE rejected_logs ADD COLUMN similarity DECIMAL(5,4) DEFAULT NULL "
+                    "COMMENT '语义相似度 0-1'")
+            cursor.execute("SHOW COLUMNS FROM rejected_logs LIKE 'matched_hash'")
+            if not cursor.fetchall():
+                cursor.execute(
+                    "ALTER TABLE rejected_logs ADD COLUMN matched_hash CHAR(64) DEFAULT NULL "
+                    "COMMENT '命中的历史简历指纹'")
+                try:
+                    cursor.execute("CREATE INDEX idx_matched_hash ON rejected_logs (matched_hash)")
+                except Exception:
+                    pass
+
+            cursor.execute(
+                "INSERT INTO job_descriptions (id, title, content, version, is_active) "
+                "SELECT %s, %s, %s, 1, 1 WHERE NOT EXISTS "
+                "(SELECT 1 FROM job_descriptions WHERE id = %s)",
+                (SETTINGS.default_job_id, "默认岗位", SETTINGS.default_jd_text,
+                 SETTINGS.default_job_id),
+            )
+            cursor.execute("SELECT RELEASE_LOCK('ai_screener_schema_v3')")
         conn.commit()
         _SCHEMA_READY = True
         return True
@@ -1325,6 +1673,12 @@ def ensure_schema(force=False):
         return False
     finally:
         if conn is not None:
+            try:
+                if got_lock:
+                    with closing(conn.cursor()) as cursor:
+                        cursor.execute("SELECT RELEASE_LOCK('ai_screener_schema_v3')")
+            except Exception:
+                pass
             try:
                 conn.close()
             except Exception:
@@ -1354,7 +1708,39 @@ def _is_unknown_column_error(exc):
     return bool(args) and args[0] == 1054
 
 
-def save_to_database(payload, file_path, resume_text=None, resume_hash=None):
+def _after_save(data, resume_text, candidate_id=None, job_id=None):
+    """入库成功后的派生数据：分析缓存 + 语义向量索引。
+
+    两者都是 best-effort：失败只记日志/指标，不影响已经成功的业务写入。
+    """
+    resume_hash = data.get("resume_hash") or ""
+    if not resume_hash:
+        return
+    try:
+        cache = get_cache()
+        if cache.enabled and resume_text:
+            _, jd_hash = get_job_and_hash(job_id)
+            key = cache.analysis_key(resume_hash, jd_hash)
+            payload = analysis_cache_payload(data, jd_hash, resume_hash)
+            cache.set_json(key, payload, SETTINGS.cache_analysis_ttl, namespace="analysis")
+    except Exception as exc:
+        logger.warning("写入分析缓存失败（不影响主流程）：%s", exc)
+
+    try:
+        semantic = get_semantic_dedup()
+        if semantic.enabled and resume_text:
+            semantic.index(
+                resume_hash=resume_hash,
+                name=data.get("name") or "",
+                candidate_id=candidate_id,
+                match_score=int(data.get("match_score") or 0),
+                resume_text=resume_text,
+            )
+    except Exception as exc:
+        logger.warning("写入语义向量失败（不影响主流程）：%s", exc)
+
+
+def save_to_database(payload, file_path, resume_text=None, resume_hash=None, job_id=None):
     """把 validate_ai_payload 校验过的结果写入 MySQL，返回 (status, data)。
 
     status 取值："ok" 写入成功；"skipped" 命中查重不入库；
@@ -1397,6 +1783,7 @@ def save_to_database(payload, file_path, resume_text=None, resume_hash=None):
     )
 
     conn = None
+    candidate_id = None
     try:
         conn = get_recruit_connection()
         with closing(conn.cursor()) as cursor:
@@ -1413,9 +1800,15 @@ def save_to_database(payload, file_path, resume_text=None, resume_hash=None):
                 conn = get_recruit_connection()
                 with closing(conn.cursor()) as cursor2:
                     cursor2.execute(INSERT_CANDIDATE_SQL, params)
+                    candidate_id = getattr(cursor2, "lastrowid", None)
+            else:
+                candidate_id = getattr(cursor, "lastrowid", None)
         conn.commit()
+        if candidate_id is not None:
+            data["candidate_id"] = int(candidate_id)
         print("✅ 成功将候选人【%s】存入数据库！匹配度：%s（指纹 %s…）"
               % (data["name"], data["match_score"], (resume_hash or "-")[:12]))
+        _after_save(data, resume_text, candidate_id, job_id)
         return STATUS_OK, data
     except Exception as e:
         print("❌ 写入数据库失败：%s" % e)
@@ -1436,40 +1829,149 @@ def save_to_database(payload, file_path, resume_text=None, resume_hash=None):
 # =====================================================================
 # 十、HTTP 接口
 # =====================================================================
+def _set_http_status(response, status_code: int) -> None:
+    if response is not None:
+        try:
+            response.status_code = status_code
+        except Exception:
+            pass
+
+
+def _set_rate_limit_headers(response, data) -> None:
+    if response is None or not isinstance(data, dict):
+        return
+    limit = data.get("max_analyses")
+    count = data.get("recent_analyses_1h")
+    if limit is not None:
+        response.headers["X-RateLimit-Limit"] = str(limit)
+    if count is not None:
+        response.headers["X-RateLimit-Remaining"] = str(max(0, int(limit or 0) - int(count)))
+        response.headers["X-RateLimit-Used"] = str(count)
+    if data.get("rate_limit_backend"):
+        response.headers["X-RateLimit-Backend"] = str(data["rate_limit_backend"])
+    if data.get("rate_limit_degraded"):
+        response.headers["X-RateLimit-Degraded"] = "1"
+
+
 @app.post("/screen_resume")
-def screen_resume_endpoint(input_data: ResumeInput):
+def screen_resume_endpoint(
+    input_data: ResumeInput,
+    x_user_id: str | None = Header(default=None, alias="X-User-Id"),
+    x_business_id: str | None = Header(default=None, alias="X-Business-Id"),
+    response: Response = None,
+):
     text = input_data.resume_text or ""
 
-    # 1) 交给 Agent：内部先做质量门槛 / 同名限流 / 指纹查重，再决定要不要调模型
-    ai_result = ask_ai_to_screen(text)
+    # 1) 交给 Agent：内部先做质量门槛 / 限流 / SHA-256 / 缓存 / 语义查重
+    ai_result = ask_ai_to_screen(
+        text,
+        user_id=x_user_id,
+        business_id=x_business_id,
+        job_id=input_data.job_id,
+    )
     if ai_result is None:
-        return {"code": 502, "status": STATUS_DB_ERROR, "msg": "AI处理失败"}
+        _set_http_status(response, 502)
+        return {"code": 502, "status": STATUS_AI_ERROR, "msg": "AI处理失败"}
 
     # 2) 校验 AI 输出（skipped / too_many_requests / invalid_resume 三个短路分支）
     status, data = validate_ai_payload(ai_result, text)
     if status == STATUS_SKIPPED:
+        _set_http_status(response, 200)
         return {"code": 200, "status": STATUS_SKIPPED,
                 "msg": "命中查重规则，已自动跳过", "data": data}
     if status == STATUS_TOO_MANY:
+        _set_http_status(response, 429)
+        _set_rate_limit_headers(response, data)
         return {"code": 429, "status": STATUS_TOO_MANY,
                 "msg": "同名简历 1 小时内分析次数超限，请稍后再试", "data": data}
     if status == STATUS_INVALID:
+        _set_http_status(response, 422)
         return {"code": 422, "status": STATUS_INVALID,
                 "msg": "简历质量不达标，或未识别到有效简历信息"}
 
     # 3) 入库：传已校验的 dict，避免二次解析
-    save_status, _ = save_to_database(data, "API接口调用")
+    save_status, saved_data = save_to_database(
+        data, "API接口调用", resume_text=text, job_id=input_data.job_id
+    )
     if save_status == STATUS_SKIPPED:
+        _set_http_status(response, 200)
         return {"code": 200, "status": STATUS_SKIPPED,
-                "msg": "命中查重规则，已自动跳过", "data": data}
+                "msg": "命中查重规则，已自动跳过", "data": saved_data or data}
     if save_status == STATUS_TOO_MANY:
+        _set_http_status(response, 429)
         return {"code": 429, "status": STATUS_TOO_MANY,
-                "msg": "同名简历 1 小时内分析次数超限，请稍后再试", "data": data}
+                "msg": "同名简历 1 小时内分析次数超限，请稍后再试", "data": saved_data or data}
     if save_status != STATUS_OK:
+        _set_http_status(response, 500)
         return {"code": 500, "status": STATUS_DB_ERROR, "msg": "保存数据库失败"}
 
     # 成功则返回数据
-    return {"code": 200, "status": STATUS_OK, "msg": "处理成功", "data": data}
+    _set_http_status(response, 200)
+    return {"code": 200, "status": STATUS_OK, "msg": "处理成功", "data": saved_data or data}
+
+
+@app.get("/health")
+def health_endpoint(response: Response = None):
+    mysql_ok = False
+    mysql_error = None
+    conn = None
+    try:
+        conn = get_recruit_connection()
+        with closing(conn.cursor()) as cursor:
+            cursor.execute("SELECT 1")
+            cursor.fetchone()
+        mysql_ok = True
+    except Exception as exc:
+        mysql_error = str(exc)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    redis_status = get_redis().status()
+    try:
+        vector_status = get_semantic_dedup().vector_store.health()
+    except Exception as exc:
+        vector_status = {
+            "enabled": SETTINGS.semantic_enabled,
+            "index_ready": False,
+            "error": str(exc),
+        }
+    degraded = bool(not redis_status.get("available") or not vector_status.get("index_ready"))
+    overall = "ok"
+    if not mysql_ok:
+        overall = "unavailable"
+        _set_http_status(response, 503)
+    elif degraded and SETTINGS.redis_url:
+        overall = "degraded"
+
+    return {
+        "status": overall,
+        "checks": {
+            "mysql": {"ok": mysql_ok, "error": mysql_error},
+            "redis": redis_status,
+            "vector": vector_status,
+        },
+        "features": {
+            "rate_limit_backend": SETTINGS.rate_limit_backend,
+            "cache_enabled": SETTINGS.cache_active,
+            "embedding_provider": SETTINGS.resolved_embedding_provider,
+            "semantic_dedup_mode": SETTINGS.semantic_dedup_mode,
+        },
+    }
+
+
+@app.get("/stats")
+def stats_endpoint():
+    cache = get_cache()
+    return {
+        "metrics": METRICS.snapshot(),
+        "cache": cache.stats() if SETTINGS.stats_enabled else {},
+        "redis": get_redis().status(),
+        "vector": get_semantic_dedup().vector_store.health(),
+    }
 
 
 # ================= 测试主程序 =================
@@ -1497,7 +1999,7 @@ def _run_file_demo():
     elif status == STATUS_OK:
         print("\n🤖 评分结果：%s" % data)
         print("\n⏳ 正在写入数据库...")
-        save_status, _ = save_to_database(data, file_path)
+        save_status, _ = save_to_database(data, file_path, resume_text=resume_content)
         if save_status == STATUS_DB_ERROR:
             print("❌ 数据库写入失败。")
 

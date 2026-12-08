@@ -38,19 +38,41 @@ CREATE TABLE IF NOT EXISTS candidates (
 --     ai_rejected:*  AI 判定不像简历 / 分数为 0 / 注入 / 格式异常
 --     skipped:*      命中查重规则，自动跳过
 CREATE TABLE IF NOT EXISTS rejected_logs (
-    id          BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键',
-    name        VARCHAR(50)              DEFAULT NULL COMMENT '候选人姓名',
-    reason      VARCHAR(255)    NOT NULL             COMMENT '拒绝原因，如 ai_rejected:zero_score / skipped:recent_high_score',
-    resume_hash CHAR(64)                 DEFAULT NULL COMMENT '简历指纹（规范化后 SHA-256）',
-    raw_score   INT                      DEFAULT NULL COMMENT 'AI 原始分数（没有则为 NULL）',
-    create_time DATETIME                 DEFAULT CURRENT_TIMESTAMP COMMENT '记录时间',
+    id           BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键',
+    name         VARCHAR(50)              DEFAULT NULL COMMENT '候选人姓名',
+    reason       VARCHAR(255)    NOT NULL             COMMENT '拒绝原因，如 ai_rejected:zero_score / skipped:recent_high_score',
+    resume_hash  CHAR(64)                 DEFAULT NULL COMMENT '简历指纹（规范化后 SHA-256）',
+    raw_score    INT                      DEFAULT NULL COMMENT 'AI 原始分数（没有则为 NULL）',
+    create_time  DATETIME                 DEFAULT CURRENT_TIMESTAMP COMMENT '记录时间',
+    similarity   DECIMAL(5,4)             DEFAULT NULL COMMENT '语义相似度 0-1（v3）',
+    matched_hash CHAR(64)                 DEFAULT NULL COMMENT '命中的历史简历指纹（v3）',
     PRIMARY KEY (id),
     KEY idx_name_time (name, create_time),
-    KEY idx_hash (resume_hash)
+    KEY idx_hash (resume_hash),
+    KEY idx_matched_hash (matched_hash)
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4
   COLLATE = utf8mb4_unicode_ci
   COMMENT = '被拒绝/被跳过的请求，用于统计误拒率';
+
+-- 岗位 JD：供缓存与后续多岗位扩展（v3）
+CREATE TABLE IF NOT EXISTS job_descriptions (
+    id          BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '岗位 ID',
+    title       VARCHAR(100)    NOT NULL             COMMENT '岗位名称',
+    content     TEXT            NOT NULL             COMMENT '岗位 JD 原文',
+    version     INT             NOT NULL DEFAULT 1   COMMENT '版本号，更新时递增',
+    is_active   TINYINT(1)      NOT NULL DEFAULT 1   COMMENT '是否启用',
+    updated_at  DATETIME        DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (id),
+    KEY idx_active (is_active)
+) ENGINE = InnoDB
+  DEFAULT CHARSET = utf8mb4
+  COLLATE = utf8mb4_unicode_ci
+  COMMENT = '岗位 JD';
+
+INSERT INTO job_descriptions (id, title, content, version, is_active)
+SELECT 1, '默认岗位', '熟悉Python、MySQL，有AI项目经验优先。', 1, 1
+WHERE NOT EXISTS (SELECT 1 FROM job_descriptions WHERE id = 1);
 
 -- 索引说明：
 --   idx_score      给历史记录页的 ORDER BY match_score DESC LIMIT 500 用

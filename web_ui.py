@@ -494,7 +494,9 @@ if analyze:
             # 后端统一校验并规范化字段，前端不再自己解析 JSON
             v_status, ai_data = validate_ai_payload(ai_result_str, resume_text)
             if v_status == "ok":
-                save_status, _ = save_to_database(ai_data, "Streamlit网页调用")
+                save_status, _ = save_to_database(
+                    ai_data, "Streamlit网页调用", resume_text=resume_text
+                )
 
     if ai_result_str is None:
         st.error("AI 请求失败，请检查网络或 API Key 后重试。")
@@ -513,12 +515,19 @@ if analyze:
         st.info("本次未重新打分、未写入数据库（查重规则：最近 3 天内已评估且分数高于 80 分）。")
         st.stop()
 
-    # ---- 分支二：不像有效简历 ----
+    # ---- 分支二：命中限流（原先会落到“写入数据库失败”的兜底文案）----
+    if v_status == "too_many_requests":
+        reason = (ai_data or {}).get("ai_review", "请求过于频繁，请稍后再试。")
+        st.warning("⛔ %s" % reason)
+        st.info("本次未调用 AI、未写入数据库。限流窗口与次数可在后端环境变量中配置。")
+        st.stop()
+
+    # ---- 分支三：不像有效简历 ----
     if ai_data is None:
         st.warning("⚠️ 这份内容不像一份有效简历（可能是乱码、空文本或无关内容），未保存。")
         st.stop()
 
-    # ---- 分支三：入库失败 ----
+    # ---- 分支四：入库失败 ----
     if save_status != "ok":
         st.error("❌ 分析完成，但写入数据库失败，请检查数据库连接后重试。")
         st.stop()
