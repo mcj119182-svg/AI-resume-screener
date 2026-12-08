@@ -25,3 +25,6 @@ benchmarks/results/*.local.json
 compose-config.log
 pip-*/
 pytest-cache-files-*/
+
+dump.rdb
+
