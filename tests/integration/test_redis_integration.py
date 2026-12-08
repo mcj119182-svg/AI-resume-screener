@@ -15,6 +15,8 @@ from redis_client import RedisClient
 from settings import Settings
 from vector_store import VectorStore
 
+pytestmark = pytest.mark.integration
+
 
 def redis_url():
     return os.getenv("TEST_REDIS_URL", "")
