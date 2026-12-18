@@ -1,0 +1,45 @@
+spring:
+  datasource:
+    url: jdbc:h2:mem:resume_test;MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1
+    driver-class-name: org.h2.Driver
+    username: sa
+    password:
+  flyway:
+    enabled: false
+  sql:
+    init:
+      mode: always
+      schema-locations: classpath:schema-test.sql
+      encoding: UTF-8
+  data:
+    redis:
+      host: 127.0.0.1
+      port: 1
+      timeout: 100ms
+      connect-timeout: 100ms
+app:
+  security:
+    api-key: test-api-key
+  ai:
+    base-url: http://127.0.0.1:1
+    internal-token: test-internal-token
+    connect-timeout-ms: 100
+    read-timeout-ms: 500
+  analysis:
+    cache-enabled: false
+    cache-prefix: scr
+    cache-ttl-seconds: 60
+    jd-cache-ttl-seconds: 60
+    dedup-days: 3
+    dedup-score: 80
+    max-resume-chars: 8000
+    min-resume-chars: 20
+  rate-limit:
+    window-minutes: 60
+    max-analyses: 20
+    backend: db
+    on-redis-error: db
+logging:
+  level:
+    root: WARN
+    com.example.resume: WARN

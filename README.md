@@ -1,323 +1,275 @@
-# AI 简历智能初筛系统（Redis 限流 / 语义查重 / 缓存 / CI）
+# AI 简历智能筛选系统
 
 [![CI](https://github.com/mcj119182-svg/AI-resume-screener/actions/workflows/ci.yml/badge.svg)](https://github.com/mcj119182-svg/AI-resume-screener/actions/workflows/ci.yml)
 [![Release](https://github.com/mcj119182-svg/AI-resume-screener/actions/workflows/release.yml/badge.svg)](https://github.com/mcj119182-svg/AI-resume-screener/actions/workflows/release.yml)
 
-> Python 3.13 · FastAPI · DeepSeek Function Calling · MySQL 8.4 · Redis 8 · Streamlit · Docker Compose · GitHub Actions
+原仓库：<https://github.com/mcj119182-svg/AI-resume-screener>
 
-在原项目基础上增量升级，保留原有 Agent、工具白名单、SHA-256 查重、质量门槛、审计和状态码，新增：
+把原来的 Python / Streamlit 单体项目渐进式升级为前后端分离的全栈系统：
 
-- **Redis 分布式限流**：Lua 滑动窗口，按候选人姓名 / 用户 / 业务标识限流；
-- **Embedding 语义查重**：Redis 8 Search 向量索引 + 可配置阈值，识别改写简历；
-- **Redis 缓存**：分析结果、Embedding、岗位 JD，带 TTL 与版本化失效；
-- **工程化**：pytest 单测/集成测试、Ruff、Dockerfile/Compose、GitHub Actions CI/CD。
-
----
-
-## 1. 架构
-
-```mermaid
-flowchart TD
-    UI["Streamlit web_ui.py"] -->|"直接调用（兼容旧路径）"| APP["ai_screener"]
-    API["FastAPI /screen_resume"] --> APP
-    APP --> PRE["precheck_resume"]
-    PRE --> Q["质量门槛"]
-    Q --> RL["Redis RateLimiter（Lua 原子滑动窗口）"]
-    RL -->|"超限"| R429["429 too_many_requests"]
-    RL --> SHA["SHA-256 精确查重（MySQL）"]
-    SHA -->|"命中"| SKIP["200 skipped"]
-    SHA --> CACHE["分析结果缓存（Redis）"]
-    CACHE -->|"命中"| SAVE["写 MySQL"]
-    CACHE --> SEM["语义查重：Embedding + Redis HNSW"]
-    SEM -->|"相似度 ≥ 阈值"| SKIP2["200 skipped: semantic_duplicate"]
-    SEM --> AGENT["DeepSeek Agent（Function Calling）"]
-    AGENT --> VAL["validate_ai_payload"]
-    VAL --> DB[("MySQL candidates / rejected_logs")]
-    VAL --> CACHE2["回填缓存"]
-    VAL --> VEC["写 Redis 向量（TTL）"]
-    API --> HEALTH["/health：MySQL / Redis / 向量索引"]
-    API --> STATS["/stats：缓存 / 限流 / 语义指标"]
+```text
+Vue 3 + Element Plus
+        │  HTTP（X-API-Key，仅调用 Java）
+        ▼
+Java 17 + Spring Boot 3（业务后端，唯一业务库写入方）
+        ├── MySQL 8.4（Flyway 版本化迁移）
+        ├── Redis 0 号库（限流 Lua、分析缓存、JD 缓存）
+        └── HTTP（X-Internal-Token）
+                 ▼
+        Python 3.13 + FastAPI（AI 服务）
+                 ├── DeepSeek / OpenAI 兼容模型与 Function Calling
+                 ├── Embedding API
+                 └── Redis 0 号库（Embedding 缓存、HNSW 语义向量，前缀隔离）
 ```
 
-存储职责：
+Java 负责岗位、JD 版本、任务、查重、限流、历史、统计和事务；Python 只负责模型、Agent 工具循环、AI 输出校验与语义向量；Vue 不访问数据库或 Python 内部接口。根目录原有 Python / Streamlit 文件作为兼容层保留，不再参与新的 Compose 部署。
 
-| 存储 | 职责 |
-|---|---|
-| MySQL | 业务数据唯一来源：`candidates`、`rejected_logs`、`job_descriptions` |
-| Redis | 限流计数、缓存、向量 ANN 索引（派生数据） |
-| Embedding Provider | 通过 OpenAI 兼容 `/embeddings` 接口调用；DeepSeek 本身不提供 embeddings |
+## 一、已实现功能
 
-**不引入第二个向量数据库**。普通 Redis 没有 `FT.CREATE/FT.SEARCH`；本项目使用 Redis 8 内置 Search（或 Redis Stack），启动时用 `FT._LIST` 探测，缺少模块时语义查重自动降级。
+- **多岗位与不可变 JD 版本**：新增、编辑、查看、启用/停用岗位；每次标题或 JD 内容变化自动生成新版本，`job_description_versions` 保留历史原文。
+- **同一简历投多个岗位**：精确查重、分析缓存、语义向量均包含 `job_id + jd_hash`；同一简历在不同岗位独立分析，不互相覆盖。
+- **完整分析任务**：`analysis_tasks` 记录 `PENDING → PROCESSING → SUCCESS / FAILED`、缓存命中、精确复用、失败原因和起止时间；AI 失败不会被标为成功。
+- **Java 业务后端**：Spring Boot 3、MyBatis-Plus、Spring Validation、Spring Security 共享 API Key、统一返回与异常、Swagger/OpenAPI、UTF-8。
+- **限流与降级**：保留 Redis Lua 原子滑动窗口（按候选人 + 岗位），AI 失败释放名额；Redis 异常时按配置降级为 MySQL 时间窗口计数或放行。
+- **查重与缓存**：Java 执行 SHA-256 规范化指纹精确查重、同岗位同 JD 版本高分复用、隔离分析缓存；缓存 Key 含简历哈希、岗位、JD 哈希、模型与 Prompt 版本。
+- **Python AI 服务**：保留真实 Function Calling 工具循环、白名单、参数校验、最多轮数、提示注入防护、结构化校验；仅保留 `extract_skills` 工具，模型不能查询或修改业务库。
+- **语义查重**：保留 Embedding 缓存、Redis Search/HNSW 与 shadow/enforce/off 模式；向量 Key 与检索过滤包含岗位和 JD 哈希；Embedding 或 Search 不可用时自动跳过语义查重，不影响主流程。
+- **候选人历史**：数据库分页、姓名/技能/岗位/JD 版本/分数/时间筛选、排序、详情、归档（逻辑删除）、CSV 导出（防公式注入）。
+- **Vue 管理端**：Dashboard、简历筛选（文本或 TXT/MD 上传）、岗位与版本抽屉、历史记录、候选人详情、任务管理。
+- **部署**：五服务 Docker Compose、持久卷、健康检查、内部网络、Nginx 反向代理、日志轮转、非 root 运行。
 
----
+## 二、目录结构与旧版兼容层
 
-## 2. 功能
+### 新架构目录
 
-### 2.1 原有功能保持不变
+```text
+backend-java/            Spring Boot 业务后端、H2 集成测试、Dockerfile
+python-ai/               独立 FastAPI AI 服务、测试、Dockerfile
+frontend/                Vue 3 + Vite + TypeScript + Element Plus、Nginx
+database/
+  migrations/            Flyway V1 旧基线、V2 多岗位与任务增量迁移
+  schema.sql             全量结构参考（使用 Flyway 时不需要手工执行）
+docker-compose.yml       五服务编排（新架构默认）
+docker-compose.legacy.yml 旧版四服务编排备份（仅旧版兼容，不要与新版同时运行）
+.env.example             环境变量模板（不含真实密钥）
+.github/workflows/       CI（三服务测试 + 旧版回归 + 镜像构建）与 Release（三镜像）
+```
 
-- 简历质量门槛：规范化后 <20 字、纯数字、乱码 → `invalid_resume`；
-- 同名限流：1 小时内最多分析 2 次（规则保留，实现改为 Redis）；
-- SHA-256 精确查重：同名 + 同指纹 + 3 天内 >80 分 → `skipped`；
-- DeepSeek Function Calling：`query_candidate_history` / `extract_skills`，最多 5 轮；
-- 输出校验：分数钳制、注入检测、字段截断；
-- MySQL 落库与 `rejected_logs` 审计；
-- 状态码：`ok / skipped / invalid_resume / too_many_requests / db_error / ai_error`。
+### 旧版兼容文件（全部保留，未删除）
 
-### 2.2 Redis 限流
+根目录原有 Python / Streamlit 文件以原项目为准保留，未覆盖、未删除：
 
-- Lua 脚本内完成“清理过期 + 计数 + 判断 + 写入 + 续期”，不是 `GET` + `INCR`；
-- 维度：`name`（默认 2 次/小时）、`user`（`X-User-Id`）、`business`（`X-Business-Id`）；
-- Key 只存哈希，不存姓名明文：`scr:v1:rl:{scope}:{sha256[:24]}`；
-- Redis 不可用时按 `RATE_LIMIT_ON_REDIS_ERROR=db|open` 降级；默认回退原 MySQL 计数，并标注 `degraded`；
-- 429 响应带 `X-RateLimit-*` 头。
+```text
+ai_screener.py           旧版 FastAPI 与筛选主流程
+web_ui.py                旧版 Streamlit 页面
+settings.py / cache.py / embeddings.py / rate_limiter.py / redis_client.py
+semantic_dedup.py / vector_store.py / recruit_db_helper.py / metrics.py
+tests/ / test_agent.py / p1_fix_test.py / scripts/ / resumes/ / benchmarks/
+schema.sql               旧版根目录建表脚本（仅供旧版初始化）
+migration_v3.sql         旧版增量迁移脚本
+Dockerfile               旧版根镜像（旧版 Compose 使用）
+requirements.txt / requirements-dev.txt  旧版依赖
+```
 
-### 2.3 Embedding 语义查重
+新旧关系：
 
-- 只缓存/索引**新分析成功**的简历；MySQL 不存原文，历史数据无法自动补向量（见限制）；
-- 语义文本规范化：NFKC、小写、合并空白、去联系方式，保留语义结构；
-- Redis HNSW 索引字段：`name_hash`、`resume_hash`、`candidate_id`、`match_score`、`created_ts`、`text_length`、`embedding`；
-- 默认判定：同姓名 + 余弦相似度 ≥ 0.92 + 历史 >80 分 + 3 天内 + 长度比例 0.6~1.8；
-- `SEMANTIC_DEDUP_MODE=off|shadow|enforce`，可先 shadow 观察再 enforce；
-- 返回 `similar_resumes`（相似度、分数、天数、hash 前缀）。
+- 新架构（`backend-java` + `python-ai` + `frontend`）由 Java 独占业务库写入，旧版文件不再参与新的 `docker-compose.yml` 部署。
+- 旧版兼容层直接访问 MySQL 的旧逻辑仍保留在根目录 Python 文件中，仅用于历史兼容与回退；**不要同时运行新旧两套服务写同一个业务库**。
+- 旧版 Compose 已备份为 `docker-compose.legacy.yml`（仅旧版兼容，默认 `docker compose` 不读取）；新架构请使用根目录 `docker-compose.yml`。
+- 新数据库结构以 `database/migrations/`（Flyway V1/V2）和 `database/schema.sql` 为准；根目录旧 `schema.sql`、`migration_v3.sql` 保留给旧版兼容层。
 
-### 2.4 Redis 缓存
-
-| 数据 | Key | TTL |
-|---|---|---|
-| 分析结果 | `scr:v1:analysis:{prompt_ver}:{model}:{jd_hash}:{resume_hash}` | 1h |
-| Embedding | `scr:v1:emb:{provider}:{model}:{dim}:{version}:{text_hash}` | 7d |
-| 岗位 JD | `scr:v1:jd:{job_id}:current` | 1h |
-| 招聘向量 | `scr:v1:vec:{resume_hash}` | 90d |
-
-不缓存简历原文、被拒结果、用户历史；缓存不绕过质量门槛和限流。
-
----
-
-## 3. 快速开始
-
-### 3.1 本地
+### 旧版本地启动（兼容层，可选）
 
 ```bash
 python -m venv .venv
 source .venv/bin/activate        # Windows: .venv\Scripts\activate
 pip install -r requirements-dev.txt
 
-cp .env.example .env             # 修改 DB_PASSWORD / API_KEY / WEB_PASSWORD
+cp .env.example .env             # 已有旧版 .env 则保留，不要覆盖真实密钥
 mysql -u root -p < schema.sql    # 或 python ai_screener.py --migrate
 
 uvicorn ai_screener:app --reload --port 8000
 streamlit run web_ui.py
 ```
 
-- API 文档：http://127.0.0.1:8000/docs
-- 页面：http://localhost:8501
-- Redis 可选：不启动 Redis 时 `RATE_LIMIT_BACKEND=db` 回退旧逻辑；语义查重需要 Redis 8（带 Search）和 Embedding 配置。
+旧版 API 文档：<http://127.0.0.1:8000/docs>；旧版页面：<http://localhost:8501>。旧版四服务 Compose 可用 `docker compose -f docker-compose.legacy.yml up -d --build`（仅旧版兼容，不要与新版五服务同时运行）。
 
-### 3.2 Docker Compose
+旧版测试：
+
+```bash
+pytest -m "not integration and not perf"
+pytest -m integration
+```
+
+## 三、Docker Compose 一键部署
+
+1. 安装 Docker 与 Docker Compose v2。
+2. 准备环境变量（不要提交 `.env`）。新部署复制模板；如果原项目已有旧版 `.env`，**保留原文件**并按 `.env.example` 补充新变量：
 
 ```bash
 cp .env.example .env
-# 至少修改 DB_PASSWORD / DB_ROOT_PASSWORD / WEB_PASSWORD
+```
+
+至少修改：`API_KEY`（模型密钥）、`API_AUTH_TOKEN`、`INTERNAL_API_TOKEN`、`DB_PASSWORD`、`DB_ROOT_PASSWORD`、`EMBEDDING_API_KEY`（可选）。真实部署保持 `AI_MOCK_MODE=false`、`APP_ENV=production`。
+
+从旧版 `.env` 升级时，新架构至少需要补充：`API_AUTH_TOKEN`、`INTERNAL_API_TOKEN`、`REDIS_HOST`、`REDIS_PORT`、`JAVA_HOST_PORT`、`FRONTEND_PORT`、`CORS_ALLOWED_ORIGINS`、`PROMPT_VERSION`、`DEDUP_DAYS`、`DEDUP_SCORE`、`MIN_RESUME_CHARS` 等；旧版已有变量（模型、数据库、Redis、Embedding、限流、语义阈值）可继续沿用。新 `docker-compose.yml` 已把 Python AI 的语义索引名/前缀固定为 `scr:ai:idx:resume_vec_v2` / `scr:ai:vec:v2:`，不会读取旧 `.env` 中的旧索引名；如果本地直接启动 `python-ai` 服务，请将其设为 v2 值。
+
+3. 构建并启动：
+
+```bash
 docker compose up -d --build
 docker compose ps
-curl http://127.0.0.1:8000/health
 ```
 
-| 服务 | 端口（宿主） | 说明 |
-|---|---|---|
-| api | 8000 | FastAPI；`/health`、`/stats` |
-| ui | 8501 | Streamlit |
-| mysql | 3307 | MySQL 8.4；自动执行 `schema.sql` |
-| redis | 6380 | Redis 8.4，内置 Search；AOF + `noeviction` |
+默认入口：
 
-> 宿主机 3307/6380 是为了避免与本机已有 MySQL/Redis 冲突，可在 `.env` 修改。
+- 前端：<http://localhost:8088>
+- Java Swagger：<http://localhost:8080/swagger-ui.html>
+- Java 健康检查：<http://localhost:8080/api/health>
+- MySQL：仅本机 `127.0.0.1:3307`；Redis：仅本机 `127.0.0.1:6380`
+- Python AI 仅在内部网络暴露 8001，不映射到宿主机
 
-### 3.3 主要环境变量
+首次启动 Java 时 Flyway 自动执行 `database/migrations`。MySQL 与 Redis 数据分别持久化到 `mysql_data`、`redis_data`。前端在构建时写入 `API_AUTH_TOKEN` 作为请求头，因此修改令牌后需 `docker compose up -d --build frontend`。
 
-完整列表见 [`.env.example`](.env.example)，关键项：
+**无模型密钥的本地演示**：可临时设置 `AI_MOCK_MODE=true` 且保持 `APP_ENV=development`。mock 返回确定性关键词匹配结果，仅用于联调，不代表真实模型质量；生产环境会拒绝以 mock 模式启动。
 
-```dotenv
-API_KEY=                         # DeepSeek Key，绝不提交
-DB_HOST=127.0.0.1
-DB_PASSWORD=change-me
-REDIS_URL=redis://127.0.0.1:6379/0
-RATE_LIMIT_BACKEND=redis
-RATE_LIMIT_MAX_ANALYSES=2
-RATE_LIMIT_WINDOW_MINUTES=60
-CACHE_ENABLED=true
-SEMANTIC_DEDUP_MODE=enforce
-SEMANTIC_DEDUP_THRESHOLD=0.92
-WEB_PASSWORD=change-me-web
+停止但保留数据：`docker compose down`。仅在确认不再需要数据时使用 `docker compose down -v`（会删除数据卷）。
 
-# 千问 Embedding（阿里云百炼，OpenAI 兼容模式）
-EMBEDDING_PROVIDER=openai_compatible
-EMBEDDING_API_BASE=https://dashscope.aliyuncs.com/compatible-mode/v1
-EMBEDDING_API_KEY=               # 填你的百炼 API Key；也支持 DASHSCOPE_API_KEY
-EMBEDDING_MODEL=text-embedding-v4
-EMBEDDING_DIM=1024
-EMBEDDING_BATCH_SIZE=10          # text-embedding-v4/v3 单次最多 10 行
-```
+## 四、本地开发
 
-### 3.4 千问 Embedding 配置（后面填 Key 即可）
-
-1. 在阿里云百炼控制台创建 API Key；
-2. 把 Key 填到 `.env` 的 `EMBEDDING_API_KEY`（或 `DASHSCOPE_API_KEY`）；
-3. 默认使用 `text-embedding-v4`、1024 维；模型也支持 2048/1536/768/512 等维度，但 **`EMBEDDING_DIM` 必须与模型输出维度、Redis 索引维度一致**；
-4. 修改维度后执行：
+### 1. 基础设施
 
 ```bash
-python scripts/reindex_vectors.py --recreate
-# 并清理旧 Embedding 缓存（或提升 CACHE_VERSION）
+docker compose up -d mysql redis
 ```
 
-- 华北2（北京）建议使用百炼业务空间专属域名：
-  `https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1`
-- 旧域名 `https://dashscope.aliyuncs.com/compatible-mode/v1` 仍可用。
-- 配置后可访问 `GET /health`，`checks.vector.enabled/search_module/index_ready` 应为 `true`。
-- 官方接口说明：[OpenAI Embedding 接口兼容](https://help.aliyun.com/zh/model-studio/embedding-interfaces-compatible-with-openai)
+此时本机映射为 MySQL `3307`、Redis `6380`。Java 本地运行需设置 `DB_PORT=3307`、`REDIS_PORT=6380`；Python 本地运行需设置 `REDIS_URL=redis://127.0.0.1:6380/0`。
 
-> DeepSeek API 文档未提供 embeddings 接口；语义查重使用上面的千问 Embedding。`EMBEDDING_PROVIDER=fake` 仅用于测试，生产环境会自动禁用。
-
----
-
-## 4. 数据库变更
-
-`schema.sql` 已包含全新安装所需结构；旧库执行：
+### 2. Python AI 服务（端口 8001）
 
 ```bash
-mysql -u root -p recruit_db < migration_v3.sql
-# 或
-python ai_screener.py --migrate
+cd python-ai
+python -m pip install -r requirements-dev.txt
+export INTERNAL_API_TOKEN=dev-internal-token-change-me
+export API_KEY=你的模型密钥
+export REDIS_URL=redis://127.0.0.1:6380/0
+export EMBEDDING_PROVIDER=auto
+uvicorn app.main:app --host 127.0.0.1 --port 8001
 ```
 
-v3 变更：
+未配置模型密钥时，可加 `AI_MOCK_MODE=true` 本地联调。Windows 终端请使用对应环境变量设置语法（`$env:变量名="值"`）。Python 不需要且不包含 MySQL 配置。
 
-- `rejected_logs.similarity DECIMAL(5,4)`、`matched_hash CHAR(64)` + 索引；
-- 新表 `job_descriptions`（默认 JD 一行）；
-- 原有 `candidates.resume_hash`、`rejected_logs` 保留。
-
----
-
-## 5. 测试
+### 3. Java 业务后端（端口 8080）
 
 ```bash
-# 全部
-pytest
-
-# 只跑单元 + 旧脚本回归
-pytest -m "not integration and not perf"
-
-# MySQL / Redis 集成（需要服务）
-TEST_MYSQL_HOST=127.0.0.1 TEST_MYSQL_USER=root TEST_MYSQL_PASSWORD=root \
-TEST_MYSQL_DB=recruit_test TEST_REDIS_URL=redis://127.0.0.1:6379/0 \
-pytest -m integration
-
-# 旧回归脚本（保留）
-python test_agent.py
-python p1_fix_test.py
-
-# Ruff
-ruff check .
+cd backend-java
+DB_HOST=127.0.0.1 DB_PORT=3307 DB_USER=recruiter DB_PASSWORD=你的密码 DB_NAME=recruit_db \
+REDIS_HOST=127.0.0.1 REDIS_PORT=6380 PYTHON_AI_URL=http://127.0.0.1:8001 \
+INTERNAL_API_TOKEN=dev-internal-token-change-me API_AUTH_TOKEN=dev-api-key-change-me \
+mvn spring-boot:run
 ```
 
-### 已实际执行的结果（2026-12-08，Windows / Python 3.13.5）
+Java 启动时会自动执行 Flyway 迁移，不需要手工建表。
 
-| 项目 | 结果 |
+### 4. Vue 前端（端口 5173）
+
+```bash
+cd frontend
+npm install
+# 可选：新建 frontend/.env.local，内容 VITE_API_KEY=dev-api-key-change-me
+npm run dev
+```
+
+Vite 将 `/api` 代理到 `http://localhost:8080`（可用 `VITE_PROXY_TARGET` 调整）。
+
+## 五、核心接口
+
+所有业务接口前缀 `/api`，除 `/api/health` 外要求请求头 `X-API-Key`。统一返回 `{ code, message, data, traceId }`，`code=0` 表示成功。
+
+| 模块 | 接口 |
 |---|---|
-| `python test_agent.py` | **162 项通过，0 失败** |
-| `python p1_fix_test.py` | **ALL PASS** |
-| `pytest -m "not perf"` | **53 passed，0 skipped**（Docker Redis 8.4.9 + MySQL） |
-| MySQL 集成测试 | **4 passed**（本地 `recruit_test`，root/root） |
-| Redis 集成测试 | **4 passed**（Docker Redis 8.4.9，含 `FT._LIST` / 向量索引 / 并发限流 / 缓存 TTL） |
-| Ruff | **All checks passed** |
-| Docker 镜像构建 | **成功**（`docker build`，本地 Python 3.13-slim 基础镜像） |
-| Docker Compose | **四服务全部 healthy**：api / ui / mysql / redis；API `/health` 200、UI `/_stcore/health` 返回 ok；用 `EMBEDDING_PROVIDER=fake` 验证时 `/health.vector` 为 `enabled=true / search_module=true / index_ready=true`（仅链路验证，不代表语义质量） |
-| GitHub Actions | 工作流已写入，**尚未推送，未声称已通过** |
+| 岗位 | `GET/POST /api/jobs`、`GET/PUT/DELETE /api/jobs/{id}`、`PUT /api/jobs/{id}/status`、`GET /api/jobs/active`、`GET /api/jobs/{id}/versions`、`GET /api/jobs/{id}/versions/{version}` |
+| 简历筛选 | `POST /api/resumes/screen`（JSON）、`POST /api/resumes/screen/upload`（multipart：`file`、`jobId`、可选 `candidateName`） |
+| 候选人 | `GET /api/candidates`、`GET/DELETE /api/candidates/{id}`、`GET /api/candidates/export` |
+| 任务 | `GET /api/tasks`、`GET /api/tasks/{taskId}` |
+| 系统 | `GET /api/dashboard/stats`、`GET /api/health` |
 
-### 真实性能采样（不是估算）
+Python 内部接口：`POST /internal/ai/analyze`（必须携带 `X-Internal-Token`），`GET /health`。Java 连接超时默认 3 秒、读取超时 120 秒；Python 异常只记录日志并转为通用错误，不把内部堆栈返回前端。
 
-环境：Windows、Python 3.13.5、MySQL 8.4.11、Docker Redis **8.4.9**（官方镜像，含 Search），
-300 次采样，结果文件：[`benchmarks/results/local-2026-12-08-docker-redis8.json`](benchmarks/results/local-2026-12-08-docker-redis8.json)。
+筛选文件限制：**仅 UTF-8 编码的 TXT、MD，单文件 ≤ 2MB，简历 ≤ 8000 字符**；不保存原始文件，只保存安全文件名来源标记。当前没有实现 PDF/DOCX 解析。
 
-| 指标 | 旧实现 | 新实现 |
-|---|---:|---:|
-| 限流 p50 | 21.855 ms（每次新建连接 + 2 次 MySQL COUNT） | **2.229 ms**（Redis Lua，经宿主端口映射） |
-| 限流 p95 | 42.440 ms | **2.934 ms** |
-| 缓存命中 p50 | — | **0.643 ms** |
-| 30 并发抢 2 个名额 | — | **allowed=2 / expected=2** |
+## 六、数据库与迁移
 
-注意：这是本机微基准，Redis 通过 Docker 端口映射访问，包含网络/容器开销；**真实 Embedding 调用和端到端 LLM 延迟未测**。没有伪造任何数字。
+- `job_descriptions`：岗位当前版本。
+- `job_description_versions`：不可变版本历史（唯一键 `job_id + version`），保存每次变更时的标题、JD 原文与哈希。
+- `candidates`：保留原表与旧字段语义，新增 `task_id`、`job_id`、`job_version`、`jd_version_id`、`job_title_snapshot`、`jd_hash`、`match_reasons`、`risk_items`、`status`、`archived`；`skills` 扩为 1000，`ai_review` 扩为 2000。新记录通过 `jd_version_id` 精确关联版本主键，并同时保留 `job_version`、岗位名称与 `jd_hash` 快照。
+- `rejected_logs`：保留原字段，新增任务/岗位/JD 版本关联。
+- `analysis_tasks`：任务生命周期、结果 ID、错误、缓存/重复标记。
 
-额外端到端验证：同一姓名连续 3 次 `precheck_resume`（真实 Redis + MySQL），结果为 `ok / ok / too_many_requests`，第三次 `backend=redis`、`count=2`，说明 Redis 限流与 MySQL 查重链路已接通。
+**旧数据兼容**：旧候选人记录无法可靠推断当时岗位，新字段保持 `NULL`，前端标注“历史未记录岗位”，不伪造回填。`V2` 迁移使用“列不存在才添加”的存储过程，保留旧数据与旧 Hash。`V1` 使用 `IF NOT EXISTS`，`V2` 为增量升级。
 
+**执行迁移前先备份**：
 
----
-
-## 6. GitHub Actions / CI-CD
-
-`.github/workflows/ci.yml`：
-
-1. **Ruff lint**；
-2. **Tests**：启动 MySQL 8.4 + Redis 8.4 service，先执行 `FT._LIST` 确认 Search 模块可用，初始化隔离的 `recruit_test`，跑单元/回归 + 集成测试；LLM 全部 mock，Embedding 用 fake，不依赖真实 API；
-3. **Docker**：`docker build` + `docker compose config` 验证。
-
-`.github/workflows/release.yml`：推送 `v*` tag 时构建并推送 GHCR 镜像（不自动部署服务器）。
-
-安全：
-
-- 仓库只提交 `.env.example`；`.env` 已在 `.gitignore`；
-- CI 使用 dummy `API_KEY`，不读取真实 Secret；
-- 测试库 `recruit_test` 与业务库隔离；
-- 工作流失败会停在具体命名步骤，没有 `continue-on-error` / 跳过失败测试。
-
----
-
-## 7. 项目结构
-
-```text
-.
-├── ai_screener.py          # 预检、Agent、校验、入库、FastAPI、/health、/stats
-├── settings.py             # 环境变量集中配置
-├── redis_client.py         # Redis 连接、熔断、Search 探测
-├── rate_limiter.py         # Lua 滑动窗口限流 + DB 降级
-├── cache.py                # 分析/Embedding/JD 缓存
-├── embeddings.py           # Embedding Provider 抽象
-├── vector_store.py         # Redis 向量索引与 KNN
-├── semantic_dedup.py       # 语义查重决策
-├── metrics.py              # 轻量指标
-├── web_ui.py               # Streamlit（补了 too_many_requests 分支）
-├── recruit_db_helper.py    # MySQL 连接（全部环境变量）
-├── schema.sql              # 全新建库
-├── migration_v3.sql        # 旧库增量迁移
-├── tests/                  # pytest 单测/集成/回归
-├── scripts/init_test_db.py # 初始化隔离测试库
-├── scripts/benchmark.py    # 真实 Redis/MySQL 微基准
-├── scripts/reindex_vectors.py
-├── benchmarks/results/     # 采样结果 JSON
-├── Dockerfile
-├── docker-compose.yml
-├── .github/workflows/
-└── .env.example
+```bash
+mysqldump -h 127.0.0.1 -P 3307 -u root -p --single-transaction --routines --triggers recruit_db > backup_before_v2.sql
 ```
 
----
+**回滚方案**：迁移均为向后兼容的加列/加表/扩字段，不删除旧列。应用异常时先停止写入、恢复备份或回退上一版应用镜像；`job_description_versions` 与 `analysis_tasks` 不应自动删除，以免破坏审计。V2 没有自动 down 脚本，避免误删业务数据。
 
-## 8. 已知限制
+## 七、Redis Key 与数据归属
 
-1. **语义查重需要 Embedding 服务**：DeepSeek 没有 embeddings 接口；不配置 provider 时语义能力关闭，SHA-256 仍正常。
-2. **历史简历无法补向量**：MySQL 只存 `resume_hash`，不存原文；语义索引从升级后新分析开始积累。
-3. **UI 仍直接 import 后端函数**：与旧行为一致；`X-User-Id` 维度限流只对 FastAPI 调用生效。README 不再声称 UI 经过 FastAPI。
-4. **接口无鉴权**：`X-User-Id` 可伪造；生产需加 API 网关/鉴权。
-5. **Redis 8 许可证**：RSALv2 / SSPLv1 / AGPLv3 三选一；商用前请确认合规。
-6. **Docker 已在本机验证**：`docker build` 成功，Compose 四服务 healthy；GitHub Actions 仍需 push 后实际运行。
-7. **性能数据范围有限**：本机用 Docker Redis 8.4.9 测了限流/缓存/并发，见上表；真实 Embedding 调用和端到端 LLM 延迟未测。`scripts/benchmark.py` 可复跑，不虚构数字。
+| 归属 | Key 示例 | 用途 / TTL |
+|---|---|---|
+| Java | `scr:java:rate:candidate_job:{nameHash32}:{jobId}` | Lua ZSET 滑动窗口，窗口时长 + 少量余量 |
+| Java | `scr:java:analysis:v2:{resumeHash}:{jobId}:{jdHash}:{model}:{promptVersion}` | 成功分析缓存，默认 3600 秒；只写成功结果 |
+| Java | `scr:java:jd:current:{jobId}` | 启用岗位 JD 缓存，默认 3600 秒，岗位修改/停用主动失效 |
+| Python | `scr:ai-v2:embedding:{provider}:{model}:{dim}:{textVersion}:{textHash}` | Embedding 缓存，默认 7 天 |
+| Python | `scr:ai:vec:v2:{jobId}:{jdHash}:{resumeHash}` | HNSW 向量 Hash，默认 90 天；索引名 `scr:ai:idx:resume_vec_v2` |
 
----
+Java 与 Python 均使用 Redis db0（Redis Search 不支持在其他 db 创建索引），通过 `scr:java:*`、`scr:ai*` 前缀和独立 Key 类型严格隔离。Redis 不可用时 Java 限流按 `RATE_LIMIT_ON_REDIS_ERROR` 降级/放行，缓存回源数据库；Python 语义查重自动关闭，主分析流程继续。
 
-## 9. 安全
+## 八、测试与验证
 
-- 所有密钥/密码走环境变量或 `.env`，不写入源码；
-- `rejected_logs` 只记录必要字段，不存简历原文；
-- Redis 向量索引只存 `name_hash`，不存姓名明文；
-- 日志不打印完整简历/密钥；
-- 生产建议：Redis ACL/密码/TLS、MySQL 最小权限账号、API 鉴权、HTTPS、备份。
+```bash
+# Python AI：13 项测试 + Ruff
+cd python-ai
+python -m pytest tests -q
+python -m ruff check . --no-cache
+
+# Java：7 项测试（H2 MySQL 模式完整 REST 流程 + 限流/CSV 单元测试）
+cd backend-java
+mvn test
+
+# 前端：3 项测试 + 类型检查 + 生产构建
+cd frontend
+npm run test
+npm run build
+
+# 旧版兼容层回归（需要旧版依赖与 MySQL/Redis，新功能不依赖）
+# 部分限流测试需要 fakeredis 的 Lua 运行时（lupa）；CI 通过 requirements-dev.txt 安装
+python -m pytest tests -q
+```
+
+Java 测试重点覆盖：同简历两岗位独立分析、精确重复复用、JD 改版后不命中旧重复结果/旧缓存、历史详情读取旧 JD 原文、候选人 `jd_version_id` 关联、停用岗位不破坏历史、拒绝/语义跳过/AI 失败的任务状态、提示词注入拒绝、TXT 上传与路径处理、归档、分页筛选、统计、CSV 防注入、Lua 脚本调用与 Redis 故障降级。
+
+**真实运行验证**（独立于 H2 自动化测试）：
+
+- 真实 MySQL 8.4 + Redis 8.4 + Python FastAPI + Java 17 + Nginx 已跑通：认证、健康检查、两岗位同简历独立分析、同岗同 JD 精确复用、JD 从 V1 改到 V2 后独立分析且旧详情仍读 V1 原文、低分缓存命中、Redis Lua 限流第 6 次返回 429、停用岗位返回 409 且历史完整、同岗位语义重复返回 SKIPPED、Dashboard 统计、CSV 导出（UTF-8 无 BOM）。
+- 真实旧库升级：从仅执行过 V1 且含旧候选人数据的 MySQL 库启动 Java，Flyway 依次执行基线、V1、V2；旧候选人保留且岗位/JD 字段保持 `NULL`，新分析正常写入并关联 `jd_version_id`。
+- Redis Search 向量索引真实创建于 db0，向量 Key 与查询过滤按岗位、JD 哈希隔离；Redis 同时存在 `scr:java:*` 与 `scr:ai*` 两类 Key。
+- 浏览器入口：通过 Nginx 访问 Vue 生产构建，六个页面路由、SPA 回退、静态资源缓存、`/api` 反向代理、UTF-8 响应头与 2MB 上传限制均已验证；并在浏览器中实际完成岗位选择、简历填写、提交和结果展示。
+- Compose 整栈：五个服务在独立项目中全部达到 healthy，前端 → Nginx → Java → Python → Redis/MySQL 链路、Flyway 自动迁移、Python 无宿主机端口均已验证。该次整栈验证使用本地已编译产物组装的临时运行时镜像，不是从 Dockerfile 全量从零构建。
+
+> 验证边界：
+> - 本次真实联调使用 `AI_MOCK_MODE=true` 与 fake Embedding，仅验证链路、状态与隔离逻辑，不代表真实模型/Embedding 质量；真实 DeepSeek 与 Embedding 效果需配置有效密钥后验证。
+> - 语义查重需要带 Search 模块的 Redis 8 / Redis Stack，普通 Redis 会自动关闭语义查重。
+> - 完整 `docker compose up -d --build` 从零构建需要访问 Docker Hub、PyPI、Maven Central 与 npm 源；本机网络受限，完整镜像构建未在本机跑完，交由 GitHub Actions CI 的 `docker` job 和 Release 工作流构建三个服务镜像。
+
+## 九、已知局限与安全说明
+
+1. **认证是共享 API Key，不是多用户账号体系**：适合单团队内部部署；没有登录、JWT、角色权限。Vue 构建时携带 Key，浏览器端可见，公网部署应改为网关或服务端登录认证。
+2. **同步分析**：当前同步等待 Java 调用 Python，没有 Kafka/RabbitMQ 异步队列；长任务依赖 HTTP 超时与任务状态查询，适合当前规模。
+3. **文件格式**：只支持 UTF-8 TXT/MD；PDF/DOCX 需要额外解析与测试，未宣称支持。
+4. **语义向量**：索引中的 `candidate_id` 在 AI 阶段为 0；查重条件使用岗位、JD 版本、姓名哈希、相似度、分数、时间与长度比例，不依赖业务库写入。
+5. **默认密钥仅用于本地开发**：生产环境必须替换 `.env.example` 中所有 `change-me` 值，并修改 `INTERNAL_API_TOKEN`（Python 生产启动会检查默认值）。
+6. 根目录旧版 `ai_screener.py`、`web_ui.py` 等文件保留用于历史兼容，仍属于旧架构，不应与新版同时对外写入同一业务库；旧版启动、测试与旧 Compose 备份见“二、目录结构与旧版兼容层”。

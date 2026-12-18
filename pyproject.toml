@@ -7,6 +7,9 @@ exclude = [
     ".tmp",
     ".piptools",
     "__pycache__",
+    "python-ai",
+    "frontend",
+    "backend-java",
 ]
 
 [tool.ruff.lint]

@@ -13,102 +13,174 @@ services:
       MYSQL_USER: ${DB_USER:-recruiter}
       MYSQL_PASSWORD: ${DB_PASSWORD:-change-me}
     ports:
-      - "${MYSQL_HOST_PORT:-3307}:3306"
+      - "127.0.0.1:${MYSQL_HOST_PORT:-3307}:3306"
     volumes:
       - mysql_data:/var/lib/mysql
-      - ./schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -p$$MYSQL_ROOT_PASSWORD --silent"]
       interval: 10s
       timeout: 5s
-      retries: 12
+      retries: 15
       start_period: 30s
+    networks: [resume-net]
+    logging: &logging
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
   redis:
     image: redis:8.4
     restart: unless-stopped
-    command:
-      - redis-server
-      - --appendonly
-      - "yes"
-      # 不用 allkeys-lru：限流 key 被 LRU 淘汰会让限流失效
-      - --maxmemory-policy
-      - noeviction
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
     ports:
-      - "${REDIS_HOST_PORT:-6380}:6379"
+      - "127.0.0.1:${REDIS_HOST_PORT:-6380}:6379"
     volumes:
       - redis_data:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
       timeout: 3s
-      retries: 12
+      retries: 15
       start_period: 5s
+    networks: [resume-net]
+    logging: *logging
 
-  api:
-    build: .
+  python-ai:
+    build:
+      context: ./python-ai
     restart: unless-stopped
-    env_file:
-      - .env
     environment:
+      APP_ENV: ${APP_ENV:-development}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      API_KEY: ${API_KEY:-}
+      API_URL: ${API_URL:-https://api.deepseek.com/chat/completions}
+      MODEL_NAME: ${MODEL_NAME:-deepseek-chat}
+      REQUEST_TIMEOUT: ${REQUEST_TIMEOUT:-90}
+      AGENT_MAX_ROUNDS: ${AGENT_MAX_ROUNDS:-5}
+      RESUME_MAX_CHARS: ${RESUME_MAX_CHARS:-8000}
+      INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN:-dev-internal-token-change-me}
+      AI_MOCK_MODE: ${AI_MOCK_MODE:-false}
+      REDIS_URL: redis://redis:6379/0
+      CACHE_ENABLED: ${CACHE_ENABLED:-true}
+      CACHE_KEY_PREFIX: ${CACHE_KEY_PREFIX:-scr}
+      CACHE_EMBEDDING_TTL: ${CACHE_EMBEDDING_TTL:-604800}
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-auto}
+      EMBEDDING_API_BASE: ${EMBEDDING_API_BASE:-}
+      EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
+      DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY:-}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-}
+      EMBEDDING_DIM: ${EMBEDDING_DIM:-1024}
+      EMBEDDING_TIMEOUT: ${EMBEDDING_TIMEOUT:-15}
+      EMBEDDING_BATCH_SIZE: ${EMBEDDING_BATCH_SIZE:-10}
+      SEMANTIC_DEDUP_MODE: ${SEMANTIC_DEDUP_MODE:-enforce}
+      SEMANTIC_DEDUP_THRESHOLD: ${SEMANTIC_DEDUP_THRESHOLD:-0.92}
+      SEMANTIC_TOP_K: ${SEMANTIC_TOP_K:-5}
+      SEMANTIC_MIN_TEXT_CHARS: ${SEMANTIC_MIN_TEXT_CHARS:-50}
+      SEMANTIC_REQUIRE_SAME_NAME: ${SEMANTIC_REQUIRE_SAME_NAME:-true}
+      SEMANTIC_LENGTH_RATIO_MIN: ${SEMANTIC_LENGTH_RATIO_MIN:-0.6}
+      SEMANTIC_LENGTH_RATIO_MAX: ${SEMANTIC_LENGTH_RATIO_MAX:-1.8}
+      SEMANTIC_INDEX_TTL_DAYS: ${SEMANTIC_INDEX_TTL_DAYS:-90}
+      VECTOR_INDEX_TYPE: ${VECTOR_INDEX_TYPE:-HNSW}
+      VECTOR_HNSW_M: ${VECTOR_HNSW_M:-16}
+      VECTOR_HNSW_EF_CONSTRUCTION: ${VECTOR_HNSW_EF_CONSTRUCTION:-200}
+      # 新架构固定使用 v2 索引名与前缀，避免旧版 .env 中旧索引名导致与旧版向量混用。
+      SEMANTIC_INDEX_NAME: "scr:ai:idx:resume_vec_v2"
+      SEMANTIC_INDEX_PREFIX: "scr:ai:vec:v2:"
+      DEDUP_DAYS: ${DEDUP_DAYS:-3}
+      DEDUP_SCORE: ${DEDUP_SCORE:-80}
+    expose:
+      - "8001"
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks: [resume-net]
+    logging: *logging
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend-java/Dockerfile
+    restart: unless-stopped
+    environment:
+      SERVER_PORT: "8080"
       DB_HOST: mysql
       DB_PORT: "3306"
       DB_USER: ${DB_USER:-recruiter}
       DB_PASSWORD: ${DB_PASSWORD:-change-me}
       DB_NAME: ${DB_NAME:-recruit_db}
-      REDIS_URL: redis://redis:6379/0
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_DATABASE: "0"
+      PYTHON_AI_URL: http://python-ai:8001
+      INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN:-dev-internal-token-change-me}
+      API_AUTH_TOKEN: ${API_AUTH_TOKEN:-dev-api-key-change-me}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:8088,http://localhost:5173}
+      MODEL_NAME: ${MODEL_NAME:-deepseek-chat}
+      PROMPT_VERSION: ${PROMPT_VERSION:-2026-12-18}
+      AI_CONNECT_TIMEOUT_MS: ${AI_CONNECT_TIMEOUT_MS:-3000}
+      AI_READ_TIMEOUT_MS: ${AI_READ_TIMEOUT_MS:-120000}
+      CACHE_ENABLED: ${CACHE_ENABLED:-true}
+      CACHE_KEY_PREFIX: ${CACHE_KEY_PREFIX:-scr}
+      CACHE_ANALYSIS_TTL: ${CACHE_ANALYSIS_TTL:-3600}
+      CACHE_JD_TTL: ${CACHE_JD_TTL:-3600}
+      DEDUP_DAYS: ${DEDUP_DAYS:-3}
+      DEDUP_SCORE: ${DEDUP_SCORE:-80}
+      RESUME_MAX_CHARS: ${RESUME_MAX_CHARS:-8000}
+      MIN_RESUME_CHARS: ${MIN_RESUME_CHARS:-20}
+      RATE_LIMIT_WINDOW_MINUTES: ${RATE_LIMIT_WINDOW_MINUTES:-60}
+      RATE_LIMIT_MAX_ANALYSES: ${RATE_LIMIT_MAX_ANALYSES:-2}
       RATE_LIMIT_BACKEND: ${RATE_LIMIT_BACKEND:-redis}
-    command: ["uvicorn", "ai_screener:app", "--host", "0.0.0.0", "--port", "8000"]
+      RATE_LIMIT_ON_REDIS_ERROR: ${RATE_LIMIT_ON_REDIS_ERROR:-db}
     ports:
-      - "8000:8000"
+      - "127.0.0.1:${JAVA_HOST_PORT:-8080}:8080"
     depends_on:
       mysql:
         condition: service_healthy
       redis:
         condition: service_healthy
+      python-ai:
+        condition: service_healthy
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/api/health"]
       interval: 15s
       timeout: 5s
-      retries: 10
-      start_period: 30s
+      retries: 15
+      start_period: 40s
+    networks: [resume-net]
+    logging: *logging
 
-  ui:
-    build: .
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        VITE_API_KEY: ${API_AUTH_TOKEN:-dev-api-key-change-me}
+        VITE_API_BASE_URL: ${VITE_API_BASE_URL:-}
     restart: unless-stopped
-    env_file:
-      - .env
-    environment:
-      DB_HOST: mysql
-      DB_PORT: "3306"
-      DB_USER: ${DB_USER:-recruiter}
-      DB_PASSWORD: ${DB_PASSWORD:-change-me}
-      DB_NAME: ${DB_NAME:-recruit_db}
-      REDIS_URL: redis://redis:6379/0
-      RATE_LIMIT_BACKEND: ${RATE_LIMIT_BACKEND:-redis}
-    command:
-      - streamlit
-      - run
-      - web_ui.py
-      - --server.address=0.0.0.0
-      - --server.port=8501
-      - --server.headless=true
     ports:
-      - "8501:8501"
+      - "${FRONTEND_PORT:-8088}:80"
     depends_on:
-      mysql:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-      api:
+      backend:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=3)"]
+      test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1/healthz"]
       interval: 15s
-      timeout: 5s
+      timeout: 3s
       retries: 10
-      start_period: 30s
+      start_period: 5s
+    networks: [resume-net]
+    logging: *logging
 
 volumes:
   mysql_data:
   redis_data:
+
+networks:
+  resume-net:
+    driver: bridge

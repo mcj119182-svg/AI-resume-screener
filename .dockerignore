@@ -1,10 +1,11 @@
 .git
 .gitignore
 .github
+.workbuddy
+.idea
 .deps
 .venv
-.venv/
-venv/
+venv
 .tmp
 .piptools
 __pycache__
@@ -15,7 +16,12 @@ __pycache__
 htmlcov
 tests
 benchmarks
+frontend/node_modules
+frontend/dist
+backend-java/target
+python-ai/tests
 .env
 .env.*
 !.env.example
 *.log
+*.md
