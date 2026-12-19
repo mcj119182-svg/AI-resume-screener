@@ -8,6 +8,7 @@ COPY . .
 RUN npm run build
 
 FROM nginx:1.27-alpine
+COPY --from=build /workspace/dist /usr/share/nginx/html
 COPY nginx.conf /etc/nginx/app.conf.template
 COPY docker-entrypoint.sh /docker-entrypoint.d/99-inject-api-key.sh
 RUN chmod +x /docker-entrypoint.d/99-inject-api-key.sh
