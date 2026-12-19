@@ -160,8 +160,10 @@ services:
     build:
       context: ./frontend
       args:
-        VITE_API_KEY: ${API_AUTH_TOKEN:-dev-api-key-change-me}
         VITE_API_BASE_URL: ${VITE_API_BASE_URL:-}
+    environment:
+      # Nginx 在反向代理时注入 X-API-Key；运行时生效，无需重建镜像
+      API_AUTH_TOKEN: ${API_AUTH_TOKEN:-dev-api-key-change-me}
     restart: unless-stopped
     ports:
       - "${FRONTEND_PORT:-8088}:80"
